@@ -343,6 +343,7 @@ PID_A=""
 wait_until 2 "bad-notify VIP removal" no_vip "$NS_A" "$IF_A" "$VIP"
 
 echo "== hung notify hook is killed after timeout and does not block shutdown"
+HANG_VIP="$VIP_ADDR/16"
 cat > "$WORK/notify-hang.sh" <<'EOF'
 #!/bin/sh
 if [ "$1" = MASTER ]; then
@@ -358,14 +359,18 @@ vrid 254
 priority 254
 advert_int 1
 preempt 1
-vip $VIP
+vip $HANG_VIP
 notify $WORK/notify-hang.sh
 EOF
 
 ip netns exec "$NS_A" "$BIN" -f -c "$WORK/hang.conf" \
     > "$WORK/daemon-hang.log" 2>&1 &
 PID_A=$!
-wait_until 5 "hung-notify instance MASTER VIP" has_vip "$NS_A" "$IF_A" "$VIP"
+wait_until 5 "hung-notify instance MASTER VIP" has_vip "$NS_A" "$IF_A" "$HANG_VIP"
+if ip netns exec "$NS_A" ip route show dev "$IF_A" |
+   grep -Fq "192.0.0.0/16"; then
+    fail "noprefixroute should prevent an automatic /16 route"
+fi
 wait_until 1 "initial advert before hung notify completes" \
     file_has "prio 254, intvl 100cs" "$WORK/cap-b.txt"
 terminate_start=$(now_ms)
@@ -375,7 +380,7 @@ hang_shutdown_ms=$(( $(now_ms) - terminate_start ))
 if [ "$hang_shutdown_ms" -gt 2800 ]; then
     fail "hung notify delayed shutdown ${hang_shutdown_ms} ms (expected < 2800 ms)"
 fi
-if has_vip "$NS_A" "$IF_A" "$VIP"; then
+if has_vip "$NS_A" "$IF_A" "$HANG_VIP"; then
     fail "VIP still present after hung-notify shutdown"
 fi
 wait_until 2 "hung notify timeout logged" \

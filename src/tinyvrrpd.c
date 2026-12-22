@@ -693,9 +693,10 @@ static bool vip_add(const struct tinyvrrp_config *cfg)
         log_msg(LOG_ERR, "failed to format VIP address");
         return false;
     }
+    /* noprefixroute keeps the kernel from changing the main routing table. */
     char *const argv[] = {
         (char *)"ip", (char *)"addr", (char *)"add", cidr,
-        (char *)"dev", (char *)cfg->interface, nullptr
+        (char *)"dev", (char *)cfg->interface, (char *)"noprefixroute", nullptr
     };
     const int result = run_command(argv, false);
     if (result != 0) {
