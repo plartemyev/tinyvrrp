@@ -5,8 +5,11 @@
 #include <arpa/inet.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <linux/if_addr.h>
 #include <linux/if_ether.h>
 #include <linux/if_packet.h>
+#include <linux/netlink.h>
+#include <linux/rtnetlink.h>
 #include <net/if.h>
 #include <net/if_arp.h>
 #include <netinet/in.h>
@@ -29,6 +32,13 @@
 #define GARP_FRAME_LEN 42u
 #define GARP_COUNT 3u
 #define RX_BATCH_MAX 32u
+#define CHILD_TIMEOUT_MS 2000u
+#define CHILD_POLL_MS 10u
+#define CHILD_WAIT_MAX_POLLS (CHILD_TIMEOUT_MS / CHILD_POLL_MS + 20u)
+#define CHILD_REAP_MAX_POLLS 100u
+#define NETLINK_DUMP_BUF 8192u
+#define NETLINK_DUMP_MAX_POLLS 512u
+#define VIP_PREFIX_MAX 32u
 
 struct iface_info {
     int ifindex;
@@ -72,13 +82,13 @@ static bool format_ipv4(uint32_t ip, char *buffer, size_t cap)
     return true;
 }
 
-static bool format_cidr(const struct tinyvrrp_config *cfg, char *buffer, size_t cap)
+static bool format_cidr(uint32_t vip, uint8_t prefix, char *buffer, size_t cap)
 {
     char ip[16];
-    if (cfg == nullptr || !format_ipv4(cfg->vip, ip, sizeof(ip))) {
+    if (!format_ipv4(vip, ip, sizeof(ip))) {
         return false;
     }
-    const int written = snprintf(buffer, cap, "%s/%u", ip, (unsigned)cfg->vip_prefix);
+    const int written = snprintf(buffer, cap, "%s/%u", ip, (unsigned)prefix);
     if (written < 0 || (size_t)written >= cap) {
         buffer[0] = '\0';
         return false;
@@ -231,7 +241,8 @@ static int open_vrrp_socket(const char *ifname, int ifindex, uint32_t local_ip)
 
 static int open_garp_socket(void)
 {
-    const int fd = socket(AF_PACKET, SOCK_RAW | SOCK_CLOEXEC, htons(ETH_P_ARP));
+    /* Protocol 0 keeps this send-only socket from queuing received ARP frames. */
+    const int fd = socket(AF_PACKET, SOCK_RAW | SOCK_CLOEXEC, 0);
     if (fd < 0) {
         log_msg(LOG_ERR, "GARP packet socket failed: %s", strerror(errno));
         return -1;
@@ -322,17 +333,46 @@ static bool send_garp(int fd, const struct iface_info *ifc,
     return ok;
 }
 
-static bool wait_child(pid_t pid, int *status)
+static void wait_poll_slice(void)
 {
-    for (unsigned i = 0; i < 1000u; i++) {
-        const pid_t result = waitpid(pid, status, 0);
+    (void)poll(nullptr, 0, (int)CHILD_POLL_MS);
+}
+
+static bool wait_child(pid_t pid, int *status, bool *timed_out)
+{
+    if (timed_out != nullptr) {
+        *timed_out = false;
+    }
+    const uint64_t deadline = now_ms() + CHILD_TIMEOUT_MS;
+    for (unsigned attempt = 0; attempt < CHILD_WAIT_MAX_POLLS; attempt++) {
+        const pid_t result = waitpid(pid, status, WNOHANG);
         if (result == pid) {
             return true;
         }
-        if (result < 0 && errno == EINTR) {
-            continue;
+        if (result < 0 && errno != EINTR) {
+            return false;
         }
-        return false;
+        if (now_ms() >= deadline) {
+            break;
+        }
+        wait_poll_slice();
+    }
+    if (timed_out != nullptr) {
+        *timed_out = true;
+    }
+    if (kill(pid, SIGKILL) != 0 && errno != ESRCH) {
+        log_msg(LOG_ERR, "failed to kill timed-out child %d: %s",
+                (int)pid, strerror(errno));
+    }
+    for (unsigned attempt = 0; attempt < CHILD_REAP_MAX_POLLS; attempt++) {
+        const pid_t result = waitpid(pid, status, WNOHANG);
+        if (result == pid) {
+            return true;
+        }
+        if (result < 0 && errno != EINTR) {
+            return false;
+        }
+        wait_poll_slice();
     }
     return false;
 }
@@ -364,8 +404,14 @@ static int run_command(char *const argv[], bool quiet)
         _exit(127);
     }
     int status = 0;
-    if (!wait_child(pid, &status)) {
+    bool timed_out = false;
+    if (!wait_child(pid, &status, &timed_out)) {
         log_msg(LOG_ERR, "waitpid failed: %s", strerror(errno));
+        return -1;
+    }
+    if (timed_out) {
+        log_msg(LOG_ERR, "command '%s' timed out after %u ms",
+                argv[0], (unsigned)CHILD_TIMEOUT_MS);
         return -1;
     }
     if (WIFEXITED(status)) {
@@ -377,10 +423,273 @@ static int run_command(char *const argv[], bool quiet)
     return -1;
 }
 
+struct vip_prefix_set {
+    uint8_t prefixes[VIP_PREFIX_MAX];
+    unsigned count;
+};
+
+static void prefix_set_add(struct vip_prefix_set *set, uint8_t prefix)
+{
+    if (set == nullptr || prefix > 32u || set->count >= VIP_PREFIX_MAX) {
+        return;
+    }
+    for (unsigned i = 0; i < set->count; i++) {
+        if (set->prefixes[i] == prefix) {
+            return;
+        }
+    }
+    set->prefixes[set->count] = prefix;
+    set->count++;
+}
+
+static bool ifa_local(const struct ifaddrmsg *ifa, int attr_len, uint32_t *out)
+{
+    if (ifa == nullptr || out == nullptr || attr_len <= 0) {
+        return false;
+    }
+    int remaining = attr_len;
+    uint32_t address = 0;
+    uint32_t local = 0;
+    bool have_address = false;
+    bool have_local = false;
+    const struct rtattr *rta = IFA_RTA(ifa);
+    for (unsigned i = 0; i < 64u && RTA_OK(rta, remaining); i++,
+         rta = RTA_NEXT(rta, remaining)) {
+        if (RTA_PAYLOAD(rta) < sizeof(uint32_t)) {
+            continue;
+        }
+        uint32_t value = 0;
+        memcpy(&value, RTA_DATA(rta), sizeof(value));
+        if (rta->rta_type == IFA_LOCAL) {
+            local = ntohl(value);
+            have_local = true;
+        } else if (rta->rta_type == IFA_ADDRESS) {
+            address = ntohl(value);
+            have_address = true;
+        }
+    }
+    if (have_local) {
+        *out = local;
+        return true;
+    }
+    if (have_address) {
+        *out = address;
+        return true;
+    }
+    return false;
+}
+
+enum netlink_step {
+    NETLINK_STEP_MORE = 0,
+    NETLINK_STEP_DONE,
+    NETLINK_STEP_FAILED
+};
+
+static int netlink_open_route(void)
+{
+    const int fd = socket(AF_NETLINK, SOCK_RAW | SOCK_CLOEXEC, NETLINK_ROUTE);
+    if (fd < 0) {
+        log_msg(LOG_WARNING, "netlink socket failed: %s", strerror(errno));
+        return -1;
+    }
+    struct sockaddr_nl local;
+    memset(&local, 0, sizeof(local));
+    local.nl_family = AF_NETLINK;
+    if (bind(fd, (const struct sockaddr *)&local, sizeof(local)) != 0) {
+        log_msg(LOG_WARNING, "netlink bind failed: %s", strerror(errno));
+        (void)close(fd);
+        return -1;
+    }
+    return fd;
+}
+
+static bool netlink_send_address_dump(int fd)
+{
+    struct {
+        struct nlmsghdr hdr;
+        struct ifaddrmsg ifa;
+    } request;
+    memset(&request, 0, sizeof(request));
+    request.hdr.nlmsg_len = NLMSG_LENGTH(sizeof(request.ifa));
+    request.hdr.nlmsg_type = RTM_GETADDR;
+    request.hdr.nlmsg_flags = NLM_F_REQUEST | NLM_F_DUMP;
+    request.hdr.nlmsg_seq = 1u;
+    request.ifa.ifa_family = AF_INET;
+    struct sockaddr_nl kernel;
+    memset(&kernel, 0, sizeof(kernel));
+    kernel.nl_family = AF_NETLINK;
+    if (sendto(fd, &request, request.hdr.nlmsg_len, 0,
+               (const struct sockaddr *)&kernel, sizeof(kernel)) !=
+        (ssize_t)request.hdr.nlmsg_len) {
+        log_msg(LOG_WARNING, "netlink dump request failed: %s", strerror(errno));
+        return false;
+    }
+    return true;
+}
+
+static enum netlink_step netlink_parse_message(struct nlmsghdr *nh,
+                                                int ifindex, uint32_t vip,
+                                                struct vip_prefix_set *set)
+{
+    if (nh->nlmsg_type == NLMSG_DONE) {
+        return NETLINK_STEP_DONE;
+    }
+    if (nh->nlmsg_type == NLMSG_ERROR) {
+        if (nh->nlmsg_len < NLMSG_LENGTH(sizeof(struct nlmsgerr))) {
+            log_msg(LOG_WARNING, "netlink error message too short");
+            return NETLINK_STEP_FAILED;
+        }
+        const struct nlmsgerr *error = NLMSG_DATA(nh);
+        if (error->error != 0) {
+            log_msg(LOG_WARNING, "netlink dump failed: %s",
+                    strerror(-error->error));
+            return NETLINK_STEP_FAILED;
+        }
+        return NETLINK_STEP_DONE;
+    }
+    if (nh->nlmsg_type != RTM_NEWADDR ||
+        nh->nlmsg_len < NLMSG_LENGTH(sizeof(struct ifaddrmsg))) {
+        return NETLINK_STEP_MORE;
+    }
+    const struct ifaddrmsg *ifa = NLMSG_DATA(nh);
+    if (ifa->ifa_family != AF_INET || (int)ifa->ifa_index != ifindex) {
+        return NETLINK_STEP_MORE;
+    }
+    const int attr_len =
+        (int)nh->nlmsg_len - (int)NLMSG_LENGTH(sizeof(*ifa));
+    uint32_t address = 0;
+    if (ifa_local(ifa, attr_len, &address) && address == vip) {
+        prefix_set_add(set, ifa->ifa_prefixlen);
+    }
+    return NETLINK_STEP_MORE;
+}
+
+static enum netlink_step netlink_parse_datagram(uint8_t *data, size_t len,
+                                                int ifindex, uint32_t vip,
+                                                struct vip_prefix_set *set)
+{
+    size_t remaining = len;
+    while (remaining >= sizeof(struct nlmsghdr)) {
+        struct nlmsghdr *nh = (struct nlmsghdr *)data;
+        if (nh->nlmsg_len < sizeof(struct nlmsghdr) ||
+            nh->nlmsg_len > remaining) {
+            break;
+        }
+        const enum netlink_step step =
+            netlink_parse_message(nh, ifindex, vip, set);
+        if (step != NETLINK_STEP_MORE) {
+            return step;
+        }
+        const size_t step_len = NLMSG_ALIGN(nh->nlmsg_len);
+        if (step_len > remaining) {
+            break;
+        }
+        data += step_len;
+        remaining -= step_len;
+    }
+    return NETLINK_STEP_MORE;
+}
+
+static bool netlink_read_dump(int fd, int ifindex, uint32_t vip,
+                              struct vip_prefix_set *out)
+{
+    bool done = false;
+    bool ok = false;
+    union {
+        struct nlmsghdr align;
+        uint8_t bytes[NETLINK_DUMP_BUF];
+    } buffer;
+    for (unsigned poll_count = 0;
+         !done && poll_count < NETLINK_DUMP_MAX_POLLS; poll_count++) {
+        struct pollfd descriptor;
+        descriptor.fd = fd;
+        descriptor.events = POLLIN;
+        descriptor.revents = 0;
+        const int ready = poll(&descriptor, 1, (int)CHILD_TIMEOUT_MS);
+        if (ready < 0) {
+            if (errno == EINTR) {
+                continue;
+            }
+            log_msg(LOG_WARNING, "netlink poll failed: %s", strerror(errno));
+            break;
+        }
+        if (ready == 0) {
+            log_msg(LOG_WARNING, "netlink dump timed out");
+            break;
+        }
+        const ssize_t received = recv(fd, buffer.bytes, sizeof(buffer.bytes), 0);
+        if (received < 0) {
+            if (errno == EINTR) {
+                continue;
+            }
+            log_msg(LOG_WARNING, "netlink receive failed: %s", strerror(errno));
+            break;
+        }
+        if (received == 0) {
+            break;
+        }
+        const enum netlink_step step = netlink_parse_datagram(
+            buffer.bytes, (size_t)received, ifindex, vip, out);
+        if (step == NETLINK_STEP_DONE) {
+            done = true;
+            ok = true;
+        } else if (step == NETLINK_STEP_FAILED) {
+            done = true;
+            ok = false;
+        }
+    }
+    if (!done) {
+        log_msg(LOG_WARNING, "netlink address dump incomplete");
+    }
+    return ok;
+}
+
+static bool collect_vip_prefixes(int ifindex, uint32_t vip,
+                                 struct vip_prefix_set *out)
+{
+    if (out == nullptr) {
+        return false;
+    }
+    out->count = 0;
+    const int fd = netlink_open_route();
+    if (fd < 0) {
+        return false;
+    }
+    bool ok = false;
+    if (netlink_send_address_dump(fd)) {
+        ok = netlink_read_dump(fd, ifindex, vip, out);
+    }
+    if (close(fd) != 0) {
+        log_msg(LOG_WARNING, "netlink close failed: %s", strerror(errno));
+    }
+    return ok;
+}
+
+static bool vip_remove_cidr(const struct tinyvrrp_config *cfg, char *cidr,
+                            bool report_failure)
+{
+    char *const argv[] = {
+        (char *)"ip", (char *)"addr", (char *)"del", cidr,
+        (char *)"dev", (char *)cfg->interface, nullptr
+    };
+    const int result = run_command(argv, !report_failure);
+    if (result == 0) {
+        log_msg(LOG_INFO, "removed VIP %s from %s", cidr, cfg->interface);
+        return true;
+    }
+    if (report_failure) {
+        log_msg(LOG_ERR, "failed to remove VIP %s from %s (status %d)",
+                cidr, cfg->interface, result);
+    } else {
+        log_msg(LOG_INFO, "no stale VIP %s on %s", cidr, cfg->interface);
+    }
+    return false;
+}
+
 static bool vip_add(const struct tinyvrrp_config *cfg)
 {
     char cidr[24];
-    if (!format_cidr(cfg, cidr, sizeof(cidr))) {
+    if (!format_cidr(cfg->vip, cfg->vip_prefix, cidr, sizeof(cidr))) {
         log_msg(LOG_ERR, "failed to format VIP address");
         return false;
     }
@@ -400,27 +709,47 @@ static bool vip_add(const struct tinyvrrp_config *cfg)
 
 static bool vip_remove(const struct tinyvrrp_config *cfg, bool report_failure)
 {
-    char cidr[24];
-    if (!format_cidr(cfg, cidr, sizeof(cidr))) {
+    char configured_cidr[24];
+    if (!format_cidr(cfg->vip, cfg->vip_prefix, configured_cidr,
+                     sizeof(configured_cidr))) {
         log_msg(LOG_ERR, "failed to format VIP address");
         return false;
     }
-    char *const argv[] = {
-        (char *)"ip", (char *)"addr", (char *)"del", cidr,
-        (char *)"dev", (char *)cfg->interface, nullptr
-    };
-    const int result = run_command(argv, !report_failure);
-    if (result == 0) {
-        log_msg(LOG_INFO, "removed VIP %s from %s", cidr, cfg->interface);
-        return true;
-    }
-    if (report_failure) {
-        log_msg(LOG_ERR, "failed to remove VIP %s from %s (status %d)",
-                cidr, cfg->interface, result);
+    struct vip_prefix_set prefixes;
+    memset(&prefixes, 0, sizeof(prefixes));
+    const unsigned ifindex = if_nametoindex(cfg->interface);
+    bool collected = false;
+    if (ifindex != 0u) {
+        collected = collect_vip_prefixes((int)ifindex, cfg->vip, &prefixes);
     } else {
-        log_msg(LOG_INFO, "no stale VIP %s on %s", cidr, cfg->interface);
+        log_msg(LOG_WARNING, "interface %s index lookup failed: %s",
+                cfg->interface, strerror(errno));
     }
-    return false;
+    if (prefixes.count == 0u) {
+        if (!collected) {
+            return vip_remove_cidr(cfg, configured_cidr, report_failure);
+        }
+        if (report_failure) {
+            log_msg(LOG_ERR, "failed to remove VIP %s from %s (not present)",
+                    configured_cidr, cfg->interface);
+        } else {
+            log_msg(LOG_INFO, "no stale VIP %s on %s",
+                    configured_cidr, cfg->interface);
+        }
+        return false;
+    }
+    bool any_removed = false;
+    for (unsigned i = 0; i < prefixes.count; i++) {
+        char cidr[24];
+        if (!format_cidr(cfg->vip, prefixes.prefixes[i], cidr, sizeof(cidr))) {
+            log_msg(LOG_ERR, "failed to format stale VIP address");
+            continue;
+        }
+        if (vip_remove_cidr(cfg, cidr, true)) {
+            any_removed = true;
+        }
+    }
+    return any_removed;
 }
 
 static void run_notify(const struct tinyvrrp_config *cfg, const char *state)
@@ -439,8 +768,14 @@ static void run_notify(const struct tinyvrrp_config *cfg, const char *state)
         _exit(127);
     }
     int status = 0;
-    if (!wait_child(pid, &status)) {
+    bool timed_out = false;
+    if (!wait_child(pid, &status, &timed_out)) {
         log_msg(LOG_ERR, "notify waitpid failed: %s", strerror(errno));
+        return;
+    }
+    if (timed_out) {
+        log_msg(LOG_WARNING, "notify %s timed out after %u ms",
+                state, (unsigned)CHILD_TIMEOUT_MS);
         return;
     }
     if (WIFEXITED(status) && WEXITSTATUS(status) == 0) {
@@ -472,9 +807,9 @@ static bool enter_master(int vrrp_fd, int garp_fd,
         vrrp_machine_takeover_failed(machine, now_ms());
         return false;
     }
+    (void)send_advert(vrrp_fd, ifc, cfg, cfg->priority);
     (void)send_garp(garp_fd, ifc, cfg);
     run_notify(cfg, "MASTER");
-    (void)send_advert(vrrp_fd, ifc, cfg, cfg->priority);
     return true;
 }
 
@@ -567,18 +902,18 @@ static void process_timer(int vrrp_fd, int garp_fd,
     }
 }
 
-static void event_loop(int vrrp_fd, int garp_fd,
+static bool event_loop(int vrrp_fd, int garp_fd,
                        const struct tinyvrrp_config *cfg,
                        const struct iface_info *ifc,
                        struct vrrp_machine *machine)
 {
     for (;;) {
         if (g_terminate) {
-            break;
+            return true;
         }
         process_timer(vrrp_fd, garp_fd, cfg, ifc, machine);
         if (g_terminate) {
-            break;
+            return true;
         }
         const int timeout = compute_timeout(machine, now_ms());
         struct pollfd descriptor;
@@ -591,7 +926,7 @@ static void event_loop(int vrrp_fd, int garp_fd,
                 continue;
             }
             log_msg(LOG_ERR, "poll failed: %s", strerror(errno));
-            break;
+            return false;
         }
         if (ready == 0) {
             continue;
@@ -602,7 +937,7 @@ static void event_loop(int vrrp_fd, int garp_fd,
         if ((descriptor.revents & (POLLERR | POLLHUP | POLLNVAL)) != 0) {
             log_msg(LOG_ERR, "VRRP socket error (revents 0x%x)",
                     (unsigned)descriptor.revents);
-            break;
+            return false;
         }
     }
 }
@@ -757,12 +1092,12 @@ int main(int argc, char **argv)
     vrrp_machine_enter_backup(&machine, now_ms());
     log_msg(LOG_NOTICE, "state INIT -> BACKUP");
 
-    event_loop(vrrp_fd, garp_fd, &cfg, &ifc, &machine);
+    const bool loop_ok = event_loop(vrrp_fd, garp_fd, &cfg, &ifc, &machine);
     shutdown_daemon(vrrp_fd, &cfg, &ifc, &machine);
     (void)close(vrrp_fd);
     (void)close(garp_fd);
     if (!g_foreground) {
         closelog();
     }
-    return 0;
+    return loop_ok ? 0 : 1;
 }

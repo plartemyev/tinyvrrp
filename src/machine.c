@@ -68,6 +68,7 @@ unsigned vrrp_machine_on_advert(struct vrrp_machine *machine, uint8_t adv_priori
         return VRRP_ACT_NONE;
     }
     if (adv_priority == 0u) {
+        machine->advert_at_ms = now_ms + (uint64_t)machine->advert_int * 1000u;
         return VRRP_ACT_SEND_ADVERT;
     }
     if (adv_priority > machine->priority ||

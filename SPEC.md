@@ -53,16 +53,18 @@ the shared IP itself or relying on ICMP/ARP reachability heuristics.
 States: `INIT`, `BACKUP`, `MASTER`.
 
 - On startup, stale managed state from a previous crash MUST be cleaned up
-  before entering `BACKUP` (remove configured VIP if present, invoke the
-  backup notification if configured).
+  before entering `BACKUP` (remove any address entries for the configured VIP
+  IP regardless of prefix if present, invoke the backup notification if
+  configured).
 - A non-owner instance starts in `BACKUP` and waits for Master_Down_Interval
   unless it receives a valid advertisement.
 - Receiving a priority-0 advertisement MUST reset the master-down timer and
   allow takeover according to RFC 5798 timing.
 - BACKUP -> MASTER:
   1. add the VIP to the configured interface;
-  2. send gratuitous ARP for the VIP (at least three frames);
-  3. invoke the notify hook with `MASTER`.
+  2. send an advertisement with the configured priority;
+  3. send gratuitous ARP for the VIP (at least three frames);
+  4. invoke the notify hook with `MASTER`.
 - MASTER -> BACKUP / graceful shutdown:
   1. on graceful shutdown, send a priority-0 advertisement when possible
      (preemption handback follows RFC 5798 without a priority-0 frame);
@@ -85,8 +87,10 @@ States: `INIT`, `BACKUP`, `MASTER`.
 If `notify` is configured, it is executed as
 `<notify> MASTER|BACKUP` with no shell interpretation of the path. It must be
 executable and return promptly; failures are logged but do not terminate the
-daemon or change VRRP state. The hook is provided so an OpenWrt wrapper can
-enable/disable DHCP and reload `dnsmasq` only while MASTER.
+daemon or change VRRP state. The daemon waits at most 2 seconds for a hook (or
+an `ip` invocation); a timed-out child is killed and the timeout is logged. The
+hook is provided so an OpenWrt wrapper can enable/disable DHCP and reload
+`dnsmasq` only while MASTER.
 
 ## 4. Daemon interface
 

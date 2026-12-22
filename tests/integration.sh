@@ -285,6 +285,8 @@ fi
 if ! has_vip "$NS_A" "$IF_A" "$VIP"; then
     fail "kill -9 should leave stale VIP on primary interface"
 fi
+# Add a stale entry for the same IP with a different prefix; restart must remove both.
+ip netns exec "$NS_A" ip addr add "$VIP_ADDR/16" dev "$IF_A"
 wait_until 2 "backup MASTER notify" last_line_is "$WORK/notify-b.log" "MASTER vip=yes"
 wait_until 3 "backup advert captured" file_has "prio 100, intvl 100cs" "$WORK/cap-a.txt"
 wait_until 3 "backup advert source" file_has "192.0.2.252 > 224.0.0.18" "$WORK/cap-a.txt"
@@ -339,6 +341,45 @@ wait_until 2 "notify failure logged" file_has "notify MASTER exited with status 
 stop_graceful "$PID_A" "bad-notify instance shutdown"
 PID_A=""
 wait_until 2 "bad-notify VIP removal" no_vip "$NS_A" "$IF_A" "$VIP"
+
+echo "== hung notify hook is killed after timeout and does not block shutdown"
+cat > "$WORK/notify-hang.sh" <<'EOF'
+#!/bin/sh
+if [ "$1" = MASTER ]; then
+    exec sleep 30
+fi
+exit 0
+EOF
+chmod +x "$WORK/notify-hang.sh"
+
+cat > "$WORK/hang.conf" <<EOF
+interface $IF_A
+vrid 254
+priority 254
+advert_int 1
+preempt 1
+vip $VIP
+notify $WORK/notify-hang.sh
+EOF
+
+ip netns exec "$NS_A" "$BIN" -f -c "$WORK/hang.conf" \
+    > "$WORK/daemon-hang.log" 2>&1 &
+PID_A=$!
+wait_until 5 "hung-notify instance MASTER VIP" has_vip "$NS_A" "$IF_A" "$VIP"
+wait_until 1 "initial advert before hung notify completes" \
+    file_has "prio 254, intvl 100cs" "$WORK/cap-b.txt"
+terminate_start=$(now_ms)
+stop_graceful "$PID_A" "hung-notify instance shutdown"
+PID_A=""
+hang_shutdown_ms=$(( $(now_ms) - terminate_start ))
+if [ "$hang_shutdown_ms" -gt 2800 ]; then
+    fail "hung notify delayed shutdown ${hang_shutdown_ms} ms (expected < 2800 ms)"
+fi
+if has_vip "$NS_A" "$IF_A" "$VIP"; then
+    fail "VIP still present after hung-notify shutdown"
+fi
+wait_until 2 "hung notify timeout logged" \
+    file_has "notify MASTER timed out after 2000 ms" "$WORK/daemon-hang.log"
 
 kill "$CAP_A" "$CAP_B" 2>/dev/null || true
 set +e

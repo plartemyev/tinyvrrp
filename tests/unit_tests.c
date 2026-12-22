@@ -367,7 +367,7 @@ static void test_machine_master(void)
     assert(vrrp_machine_on_advert(&machine, 0, 0xc00002fbu, 5000) ==
            VRRP_ACT_SEND_ADVERT);
     assert(machine.state == VRRP_STATE_MASTER);
-    assert(machine.advert_at_ms == 5609);
+    assert(machine.advert_at_ms == 6000);
     assert(vrrp_machine_on_advert(&machine, 90, 0xc00002fbu, 5000) == VRRP_ACT_NONE);
     assert(vrrp_machine_on_advert(&machine, 100, 0xc00002fcu, 5000) == VRRP_ACT_NONE);
     assert(machine.state == VRRP_STATE_MASTER);

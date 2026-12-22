@@ -96,6 +96,8 @@ mode under procd.
 `advert_int` is in whole seconds and must be 1..40 (the VRRPv3 header encodes
 it in centiseconds in a 12-bit field). `tinyvrrpd` accepts `-f` to stay in the
 foreground and log to stderr, and `-c PATH` to select an alternate config.
+State-change hooks and `ip` invocations are bounded by a 2 s timeout; a hook
+that does not finish is killed and logged without changing VRRP state.
 
 ## Building and testing
 
