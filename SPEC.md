@@ -1,0 +1,224 @@
+# tinyvrrp specification
+
+Status: draft 1 — 2026-12-22. Implementation pending.
+
+The key words MUST, MUST NOT, SHOULD, SHOULD NOT and MAY are to be interpreted
+as described in RFC 2119.
+
+## 1. Purpose and scope
+
+`tinyvrrp` is a minimal VRRPv3 IPv4 speaker intended for constrained Linux
+systems, primarily OpenWrt routers with limited flash/overlay space.
+
+The reference problem is a two-router LAN:
+
+- a primary router (for example MikroTik RouterOS 7.x), normally the master;
+- a backup router (OpenWrt 25.12.x on a small MIPS/ath79 device), normally the
+  backup;
+- one shared IPv4 address used as clients' default gateway and DNS server;
+- a backup router with roughly 2 MiB of free overlay space, where `keepalived`
+  and its dependencies do not fit.
+
+The protocol must provide deterministic failover and handback without probing
+the shared IP itself or relying on ICMP/ARP reachability heuristics.
+
+## 2. Protocol subset
+
+`tinyvrrp` implements VRRPv3 IPv4 as defined by RFC 5798 with these limits:
+
+- VRRP version 3, IPv4 only. VRRPv2 and IPv6 MUST NOT be required.
+- One virtual router instance per process and one virtual IPv4 address.
+- Multicast advertisements to `224.0.0.18`, IP protocol 112, TTL 255.
+- Advertisement source address MUST be the primary IPv4 address of the
+  configured interface.
+- VRID range 1..255; priority range 1..254. Priority 255 (address owner) is
+  out of scope and MUST be rejected by configuration validation.
+- No authentication (authentication is deprecated in VRRPv3); packets with
+  invalid checksum, version, type, VRID, TTL, virtual-address list or
+  advertisement interval MUST be discarded.
+- Advertisement interval is configured in whole seconds, default 1 s, and is
+  encoded in centiseconds in the VRRPv3 header. Both peers MUST use the same
+  interval.
+- Checksum MUST use the IPv4 pseudo-header and the VRRP message, per RFC 5798.
+- Preemption is configurable (default enabled). On MASTER, receiving an
+  advertisement with higher priority (or equal priority and higher primary
+  address) MUST cause transition to BACKUP.
+- A master MUST send an advertisement with priority 0 when releasing the role
+  gracefully before shutdown.
+- Master_Down_Interval is `3 * advert_int + skew_time`, where
+  `skew_time = ((256 - priority) / 256) * advert_int`.
+
+## 3. State machine and data plane
+
+States: `INIT`, `BACKUP`, `MASTER`.
+
+- On startup, stale managed state from a previous crash MUST be cleaned up
+  before entering `BACKUP` (remove configured VIP if present, invoke the
+  backup notification if configured).
+- A non-owner instance starts in `BACKUP` and waits for Master_Down_Interval
+  unless it receives a valid advertisement.
+- Receiving a priority-0 advertisement MUST reset the master-down timer and
+  allow takeover according to RFC 5798 timing.
+- BACKUP -> MASTER:
+  1. add the VIP to the configured interface;
+  2. send gratuitous ARP for the VIP (at least three frames);
+  3. invoke the notify hook with `MASTER`.
+- MASTER -> BACKUP / graceful shutdown:
+  1. send a priority-0 advertisement when possible;
+  2. invoke the notify hook with `BACKUP` (allowing a DHCP hook to stop first);
+  3. remove the VIP from the interface.
+- VIP add/remove MUST use the system `ip` utility or equivalent and MUST check
+  command exit status. A failure to add the VIP MUST be logged and the
+  instance MUST NOT claim MASTER as if it succeeded.
+- Gratuitous ARP MUST be implemented in-process (raw `AF_PACKET` socket) so no
+  external `arping` tool is required.
+- Baseline operation uses the interface's MAC address for the VIP and sends
+  GARP on every MASTER transition, like `keepalived` without VMAC. Supporting
+  the VRRP virtual MAC (`00:00:5e:00:01:<VRID>`) via macvlan is optional and
+  MUST NOT require `kmod-macvlan` for baseline operation.
+- The daemon MUST NOT modify routing tables, DHCP, DNS or firewall rules.
+  State-dependent actions are delegated to the configured notification script.
+
+### Notification hook
+
+If `notify` is configured, it is executed as
+`<notify> MASTER|BACKUP` with no shell interpretation of the path. It must be
+executable and return promptly; failures are logged but do not terminate the
+daemon or change VRRP state. The hook is provided so an OpenWrt wrapper can
+enable/disable DHCP and reload `dnsmasq` only while MASTER.
+
+## 4. Daemon interface
+
+Default configuration path: `/etc/tinyvrrp.conf`.
+
+Simple key-value lines; blank lines and `#` comments are ignored. Supported
+keys:
+
+| Key | Required | Default | Meaning |
+| --- | --- | --- | --- |
+| `interface` | yes | — | Network interface for VRRP and VIP |
+| `vrid` | yes | — | Virtual router ID, 1..255 |
+| `priority` | no | 100 | Priority, 1..254 |
+| `advert_int` | no | 1 | Advertisement interval in seconds, 1..255 |
+| `preempt` | no | 1 | Enable preemption (`0`/`1`) |
+| `vip` | yes | — | Single virtual IPv4 address with prefix, e.g. `192.0.2.254/24` |
+| `notify` | no | — | Absolute path to state-change hook |
+
+Command line:
+
+- `tinyvrrpd [-f] [-c PATH]`
+- `-f`: foreground/log to stderr (procd mode); without it, daemonize.
+- `-c PATH`: alternate configuration path.
+- Non-zero exit on invalid configuration, missing interface/IPv4 address, or
+  socket setup failure.
+
+Signals:
+
+- `SIGTERM`/`SIGINT`: graceful release (priority-0 advertisement, notify
+  BACKUP, remove VIP, exit).
+- No dynamic reload is required in v1; restart via procd/init script.
+
+Logging: uses syslog when daemonized or stderr in foreground; state transitions
+and protocol validation errors are logged.
+
+## 5. Implementation constraints
+
+- Language: C23 (`-std=c23`), original code, GPL-2.0-only.
+- Build warnings clean with `-Wall -Wextra -Wpedantic -Werror`; also checked
+  with `cppcheck`/`clang-tidy` where available.
+- No dynamic memory allocation after initialization; fixed static/stack data.
+- No recursion; loops have explicit bounds; functions kept small (roughly
+  sight-sized, <= ~60 lines); assertions/checks on invariants and return
+  values.
+- Linux-only socket/interface APIs; musl-compatible; no external libraries
+  beyond libc.
+- Binary size target: tens of KiB when statically linked; package footprint
+  small enough for a router with around 2 MiB free overlay.
+- Build: upstream `Makefile` with `all`, `clean`, `install`, `check` targets.
+
+## 6. OpenWrt integration
+
+Package name: `tinyvrrp`. Planned layout in the OpenWrt packages feed:
+
+- `net/tinyvrrp/Makefile` — fetches a tagged source release tarball, pins
+  `PKG_HASH`, installs binary, init script and UCI config.
+- `/usr/sbin/tinyvrrpd`
+- `/etc/init.d/tinyvrrpd` — procd service (`USE_PROCD=1`), translates UCI
+  `/etc/config/tinyvrrp` into a runtime config and starts `tinyvrrpd -f -c`.
+- `/etc/config/tinyvrrp` — `config instance '<name>'` with the same options as
+  the daemon config (`interface`, `vrid`, `priority`, `advert_int`, `preempt`,
+  `vip`, `notify`); marked as a conffile.
+- No package dependencies beyond base OpenWrt (`ip` from base busybox).
+- Sample notify script for DHCP is provided as documentation/example where
+  appropriate; it is operator policy, not part of the daemon.
+
+## 7. Safety and operational requirements
+
+- The VIP MUST NOT be configured statically on the primary router's normal
+  interface or in recovery/netboot configurations. Only the active VRRP master
+  may own it.
+- On the primary (for example RouterOS) use a separate real address and assign
+  the VIP only to the VRRP interface (RouterOS cannot be priority 255 and
+  requires VIP != real interface address).
+- Both peers MUST use the same VRID, VIP list, version, interval and compatible
+  preemption settings; LAN firewall MUST permit IPv4 protocol 112 from
+  `224.0.0.18`.
+- Backup DHCP must advertise gateway/DNS as the VIP and use a pool disjoint
+  from the primary's pool to avoid conflicts on handback; it must be active
+  only in MASTER state.
+- A recovery/netboot image without VRRP produces no advertisements and owns no
+  VIP; the backup stays MASTER. This is intended behaviour.
+- Limit of protocol: VRRP cannot detect a non-VRRP host that statically owns
+  the VIP; that is an operational misconfiguration.
+
+## 8. Non-goals
+
+- IPv6 / VRRPv3 IPv6.
+- VRRPv2, authentication, unicast peers, multiple VRIDs per process, multiple
+  VIPs per instance.
+- LVS/load balancing, health checkers, BFD, connection-tracking sync, GARP
+  refresh beyond transitions.
+- Link-state tracking beyond normal socket errors, dynamic reload, SNMP, D-Bus.
+- Managing DHCP/DNS/firewall/routing configuration directly.
+- Replacing `keepalived` for general-purpose Linux servers.
+
+## 9. Verification and acceptance criteria
+
+Host tests:
+
+- Packet encode/decode and VRRPv3 pseudo-header checksum vectors.
+- State/timer unit tests: master-down calculation, preemption, priority 0,
+  graceful shutdown, malformed packet rejection.
+- Two-instance integration test in a `veth`/netns pair: election, failover,
+  handback, VIP add/remove, GARP emission, notify invocation, restart cleanup.
+
+OpenWrt and interoperability:
+
+- Cross-build for `ath79/mips_24kc` with OpenWrt SDK and at least one second
+  architecture (`x86_64`); install and run on OpenWrt 25.12.x with limited
+  overlay.
+- Interoperate with MikroTik RouterOS 7.25.2 VRRPv3 IPv4 (primary priority
+  200, backup priority 100, 1 s interval):
+  - abrupt primary outage: backup becomes MASTER within master-down interval
+    and clients recover via VIP + GARP;
+  - graceful primary disable/reboot: priority-0 triggers prompt takeover;
+  - primary booted into netboot/recovery image without VRRP: backup remains
+    MASTER, no duplicate VIP;
+  - primary returns: preemption restores primary as MASTER and backup cleanly
+    releases VIP and stops DHCP;
+  - no packet loops, duplicate addresses, or persisting stale VIP after
+    daemon stop/restart;
+  - verify with `tcpdump` that VRRPv3 adverts have TTL 255, correct checksum,
+    multicast destination and expected timing, and verify client gateway and
+    DNS recovery (including at least one Wi-Fi client if available).
+- `scripts/checkpatch.pl --strict` clean package commit; OpenWrt packages feed
+  submission contains only the recipe/init/UCI files, with source fetched from
+  a tagged upstream release.
+
+## 10. Open issues / future work
+
+- Validate whether physical-MAC + GARP handover is reliable for all client OSes
+  in the target network; add optional macvlan virtual MAC support if needed.
+- Measure and document handback timing and DHCP overlap with RouterOS
+  `on-master`/`on-backup` hooks.
+- Evaluate optional link-state supervision and multiple instances if demanded.
