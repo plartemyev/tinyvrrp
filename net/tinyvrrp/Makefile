@@ -8,7 +8,7 @@ PKG_RELEASE:=1
 
 PKG_SOURCE:=tinyvrrp-$(PKG_VERSION).tar.gz
 PKG_SOURCE_URL:=https://github.com/plartemyev/tinyvrrp/releases/download/v$(PKG_VERSION)
-PKG_HASH:=838ed9faf3664e0e7fd38373e1f045c10ccc74b034c287526b89cc1419825742
+PKG_HASH:=46bddb3511e88dde3dbe589a944555939d436af0588410d40e9e083cf65d9ece
 PKG_LICENSE:=GPL-2.0-only
 PKG_LICENSE_FILES:=LICENSE
 PKG_MAINTAINER:=Pavel Artemev <a@pavel.bz>

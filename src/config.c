@@ -162,13 +162,19 @@ static void strip_comment(char *line)
     }
 }
 
-static bool parse_line(struct tinyvrrp_config *cfg, unsigned *seen, char *line,
-                       const char *path, unsigned line_no)
+enum line_result {
+    LINE_SKIP = 0,
+    LINE_KV,
+    LINE_ERROR
+};
+
+static enum line_result split_line(char *line, char **key, const char **value,
+                                   const char *path, unsigned line_no)
 {
     strip_comment(line);
     char *text = trim(line);
-    if (*text == '\0' || *text == '#') {
-        return true;
+    if (*text == '\0') {
+        return LINE_SKIP;
     }
     char *sep = text;
     while (*sep != '\0' && *sep != ' ' && *sep != '\t') {
@@ -176,26 +182,36 @@ static bool parse_line(struct tinyvrrp_config *cfg, unsigned *seen, char *line,
     }
     if (*sep == '\0') {
         fprintf(stderr, "tinyvrrpd: %s:%u: missing value\n", path, line_no);
-        return false;
+        return LINE_ERROR;
     }
     *sep++ = '\0';
-    char *value = trim(sep);
-    if (*value == '\0') {
+    const char *trimmed = trim(sep);
+    if (*trimmed == '\0') {
         fprintf(stderr, "tinyvrrpd: %s:%u: empty value\n", path, line_no);
-        return false;
+        return LINE_ERROR;
     }
-    const int key = key_lookup(text);
-    if (key < 0 || key >= KEY_COUNT) {
-        fprintf(stderr, "tinyvrrpd: %s:%u: unknown key '%s'\n", path, line_no, text);
-        return false;
-    }
-    const unsigned bit = 1u << (unsigned)key;
-    if ((*seen & bit) != 0u) {
-        fprintf(stderr, "tinyvrrpd: %s:%u: duplicate key '%s'\n", path, line_no, text);
-        return false;
-    }
-    *seen |= bit;
+    *key = text;
+    *value = trimmed;
+    return LINE_KV;
+}
+
+static bool parse_number(const char *value, unsigned min, unsigned max,
+                         uint8_t *out, const char *label, const char *path,
+                         unsigned line_no)
+{
     unsigned number = 0;
+    if (out == nullptr || !parse_uint(value, min, max, &number)) {
+        fprintf(stderr, "tinyvrrpd: %s:%u: %s must be %u..%u\n",
+                path, line_no, label, min, max);
+        return false;
+    }
+    *out = (uint8_t)number;
+    return true;
+}
+
+static bool apply_key(struct tinyvrrp_config *cfg, int key, const char *value,
+                      const char *path, unsigned line_no)
+{
     switch (key) {
     case KEY_INTERFACE:
         if (!valid_interface_name(value)) {
@@ -205,27 +221,12 @@ static bool parse_line(struct tinyvrrp_config *cfg, unsigned *seen, char *line,
         memcpy(cfg->interface, value, strlen(value) + 1u);
         return true;
     case KEY_VRID:
-        if (!parse_uint(value, 1u, 255u, &number)) {
-            fprintf(stderr, "tinyvrrpd: %s:%u: vrid must be 1..255\n", path, line_no);
-            return false;
-        }
-        cfg->vrid = (uint8_t)number;
-        return true;
+        return parse_number(value, 1u, 255u, &cfg->vrid, "vrid", path, line_no);
     case KEY_PRIORITY:
-        if (!parse_uint(value, 1u, 254u, &number)) {
-            fprintf(stderr, "tinyvrrpd: %s:%u: priority must be 1..254\n", path, line_no);
-            return false;
-        }
-        cfg->priority = (uint8_t)number;
-        return true;
+        return parse_number(value, 1u, 254u, &cfg->priority, "priority", path, line_no);
     case KEY_ADVERT_INT:
-        if (!parse_uint(value, 1u, TINYVRRP_ADVERT_INT_MAX, &number)) {
-            fprintf(stderr, "tinyvrrpd: %s:%u: advert_int must be 1..%u\n",
-                    path, line_no, (unsigned)TINYVRRP_ADVERT_INT_MAX);
-            return false;
-        }
-        cfg->advert_int = (uint8_t)number;
-        return true;
+        return parse_number(value, 1u, TINYVRRP_ADVERT_INT_MAX, &cfg->advert_int,
+                            "advert_int", path, line_no);
     case KEY_PREEMPT:
         if (strcmp(value, "0") != 0 && strcmp(value, "1") != 0) {
             fprintf(stderr, "tinyvrrpd: %s:%u: preempt must be 0 or 1\n", path, line_no);
@@ -249,9 +250,35 @@ static bool parse_line(struct tinyvrrp_config *cfg, unsigned *seen, char *line,
         cfg->has_notify = true;
         return true;
     default:
-        fprintf(stderr, "tinyvrrpd: %s:%u: unsupported key\n", path, line_no);
         return false;
     }
+}
+
+static bool parse_line(struct tinyvrrp_config *cfg, unsigned *seen, char *line,
+                       const char *path, unsigned line_no)
+{
+    char *key = nullptr;
+    const char *value = nullptr;
+    const enum line_result split =
+        split_line(line, &key, &value, path, line_no);
+    if (split == LINE_SKIP) {
+        return true;
+    }
+    if (split != LINE_KV) {
+        return false;
+    }
+    const int key_id = key_lookup(key);
+    if (key_id < 0 || key_id >= KEY_COUNT) {
+        fprintf(stderr, "tinyvrrpd: %s:%u: unknown key '%s'\n", path, line_no, key);
+        return false;
+    }
+    const unsigned bit = 1u << (unsigned)key_id;
+    if ((*seen & bit) != 0u) {
+        fprintf(stderr, "tinyvrrpd: %s:%u: duplicate key '%s'\n", path, line_no, key);
+        return false;
+    }
+    *seen |= bit;
+    return apply_key(cfg, key_id, value, path, line_no);
 }
 
 bool config_load(struct tinyvrrp_config *cfg, const char *path)
