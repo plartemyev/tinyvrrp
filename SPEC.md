@@ -1,6 +1,6 @@
 # tinyvrrp specification
 
-Status: draft 1 — 2026-12-22. Implementation pending.
+Status: draft 1 — 2026-12-22. Implemented; see README.md for build/test status.
 
 The key words MUST, MUST NOT, SHOULD, SHOULD NOT and MAY are to be interpreted
 as described in RFC 2119.
@@ -36,9 +36,9 @@ the shared IP itself or relying on ICMP/ARP reachability heuristics.
 - No authentication (authentication is deprecated in VRRPv3); packets with
   invalid checksum, version, type, VRID, TTL, virtual-address list or
   advertisement interval MUST be discarded.
-- Advertisement interval is configured in whole seconds, default 1 s, and is
-  encoded in centiseconds in the VRRPv3 header. Both peers MUST use the same
-  interval.
+- Advertisement interval is configured in whole seconds, default 1 s, range
+  1..40 s (12-bit centisecond field), and is encoded in centiseconds in the
+  VRRPv3 header. Both peers MUST use the same interval.
 - Checksum MUST use the IPv4 pseudo-header and the VRRP message, per RFC 5798.
 - Preemption is configurable (default enabled). On MASTER, receiving an
   advertisement with higher priority (or equal priority and higher primary
@@ -64,7 +64,8 @@ States: `INIT`, `BACKUP`, `MASTER`.
   2. send gratuitous ARP for the VIP (at least three frames);
   3. invoke the notify hook with `MASTER`.
 - MASTER -> BACKUP / graceful shutdown:
-  1. send a priority-0 advertisement when possible;
+  1. on graceful shutdown, send a priority-0 advertisement when possible
+     (preemption handback follows RFC 5798 without a priority-0 frame);
   2. invoke the notify hook with `BACKUP` (allowing a DHCP hook to stop first);
   3. remove the VIP from the interface.
 - VIP add/remove MUST use the system `ip` utility or equivalent and MUST check
@@ -99,7 +100,7 @@ keys:
 | `interface` | yes | — | Network interface for VRRP and VIP |
 | `vrid` | yes | — | Virtual router ID, 1..255 |
 | `priority` | no | 100 | Priority, 1..254 |
-| `advert_int` | no | 1 | Advertisement interval in seconds, 1..255 |
+| `advert_int` | no | 1 | Advertisement interval in seconds, 1..40 |
 | `preempt` | no | 1 | Enable preemption (`0`/`1`) |
 | `vip` | yes | — | Single virtual IPv4 address with prefix, e.g. `192.0.2.254/24` |
 | `notify` | no | — | Absolute path to state-change hook |
@@ -138,7 +139,8 @@ and protocol validation errors are logged.
 
 ## 6. OpenWrt integration
 
-Package name: `tinyvrrp`. Planned layout in the OpenWrt packages feed:
+Package name: `tinyvrrp`. Layout in the OpenWrt packages feed (provided under
+`net/tinyvrrp/`):
 
 - `net/tinyvrrp/Makefile` — fetches a tagged source release tarball, pins
   `PKG_HASH`, installs binary, init script and UCI config.

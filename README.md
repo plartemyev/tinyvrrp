@@ -6,8 +6,10 @@ A tiny VRRPv3 (IPv4) speaker for resource-constrained OpenWrt routers.
 router (for example MikroTik RouterOS) and a small OpenWrt backup router that
 cannot afford the disk/RAM footprint of `keepalived` or `frr-vrrpd`.
 
-**Status:** design/specification phase. The normative behaviour is in
-[SPEC.md](SPEC.md); implementation and packaging are not yet complete.
+**Status:** implemented — C23 daemon, host unit/integration tests, and OpenWrt
+package files are present. Cross-building with the OpenWrt SDK and
+interoperability testing with RouterOS 7.x remain to be validated (see
+[SPEC.md](SPEC.md) §9).
 
 ## Why
 
@@ -29,7 +31,7 @@ does not run VRRP stays silent, so the backup simply remains master. When the
 proper router returns with VRRP configured, it advertises and takes the VIP
 back cleanly.
 
-## Planned features
+## Features
 
 - VRRPv3 IPv4 only (RFC 5798), interoperable with MikroTik RouterOS VRRP and
   `keepalived` VRRPv3 IPv4.
@@ -60,9 +62,9 @@ The shared address exists only on the VRRP interface. It must not be assigned
 statically on the primary router's normal LAN interface or in any recovery
 image.
 
-## Planned configuration
+## Configuration
 
-Daemon configuration (generic Linux):
+Daemon configuration (generic Linux; default path `/etc/tinyvrrp.conf`):
 
 ```ini
 interface br-lan
@@ -91,6 +93,27 @@ The daemon itself reads the simple key-value format; the OpenWrt init script
 translates UCI into a runtime configuration and runs the daemon in foreground
 mode under procd.
 
+`advert_int` is in whole seconds and must be 1..40 (the VRRPv3 header encodes
+it in centiseconds in a 12-bit field). `tinyvrrpd` accepts `-f` to stay in the
+foreground and log to stderr, and `-c PATH` to select an alternate config.
+
+## Building and testing
+
+```sh
+make
+make check
+make install
+```
+
+`make check` runs the unit tests and a two-namespace `veth` integration test
+that exercises election, abrupt failover, restart cleanup, preemptive handback,
+graceful priority-0 shutdown, GARP/VIP handling, notification ordering, and
+VRRP packet capture validation. It needs `unshare` user namespaces, `ip`,
+`tcpdump`, and `ping`. The OpenWrt package recipe, procd init script, and UCI
+config live in `net/tinyvrrp/` and can be copied into an OpenWrt packages feed.
+`scripts/make-release-tarball.sh 0.1.0` builds the deterministic release
+tarball whose digest is pinned by the package recipe.
+
 ## Operational notes
 
 - Allow VRRP on the LAN firewall: IPv4 protocol 112 to multicast `224.0.0.18`.
@@ -110,6 +133,12 @@ mode under procd.
 | `README.md` | Overview and usage |
 | `SPEC.md` | Normative design and acceptance criteria |
 | `LICENSE` | GPL-2.0-only |
+| `Makefile` | Build, install, and check targets |
+| `src/` | `tinyvrrpd` daemon source |
+| `tests/` | Unit tests and netns/veth integration test |
+| `examples/notify-dhcp.sh` | Example OpenWrt DHCP state hook |
+| `net/tinyvrrp/` | OpenWrt package recipe, init script, UCI config |
+| `scripts/make-release-tarball.sh` | Release tarball generator |
 
 ## License
 
