@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: GPL-2.0-only
 set -eu
 
-version="${1:-0.1.0}"
+version="${1:-0.2.0}"
 root="$(CDPATH= cd -- "$(dirname "$0")/.." && pwd)"
 base="$root/tmp/release"
 stage="$base/tinyvrrp-$version"

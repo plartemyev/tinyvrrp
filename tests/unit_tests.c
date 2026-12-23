@@ -32,6 +32,7 @@ static void test_config_valid(void)
         "priority 200 # inline comment\n"
         "advert_int 2\n"
         "preempt 0\n"
+        "vmac 0\n"
         "vip 192.0.2.254/24\n"
         "notify /usr/share/tinyvrrp/notify.sh\n";
     assert(write_text(kConfigPath, full));
@@ -42,6 +43,7 @@ static void test_config_valid(void)
     assert(cfg.priority == 200);
     assert(cfg.advert_int == 2);
     assert(!cfg.preempt);
+    assert(!cfg.vmac);
     assert(cfg.vip == 0xc00002feu);
     assert(cfg.vip_prefix == 24);
     assert(cfg.has_notify);
@@ -56,6 +58,7 @@ static void test_config_valid(void)
     assert(cfg.priority == 100);
     assert(cfg.advert_int == 1);
     assert(cfg.preempt);
+    assert(cfg.vmac);
     assert(!cfg.has_notify);
     assert(cfg.vip_prefix == 32);
     assert(config_advert_cs(&cfg) == 100);
@@ -80,6 +83,8 @@ static void test_config_invalid(void)
     expect_bad_config("interface br-lan\nvrid 1\nadvert_int 0\nvip 10.0.0.5/24\n");
     expect_bad_config("interface br-lan\nvrid 1\nadvert_int 41\nvip 10.0.0.5/24\n");
     expect_bad_config("interface br-lan\nvrid 1\npreempt 2\nvip 10.0.0.5/24\n");
+    expect_bad_config("interface br-lan\nvrid 1\nvmac 2\nvip 10.0.0.5/24\n");
+    expect_bad_config("interface br-lan\nvrid 1\nvmac yes\nvip 10.0.0.5/24\n");
     expect_bad_config("interface br-lan\nvrid 1\nvip 10.0.0.5\n");
     expect_bad_config("interface br-lan\nvrid 1\nvip 10.0.0.999/24\n");
     expect_bad_config("interface br-lan\nvrid 1\nvip 10.0.0.5/0\n");

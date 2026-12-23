@@ -12,6 +12,7 @@ enum config_key {
     KEY_ADVERT_INT,
     KEY_PREEMPT,
     KEY_VIP,
+    KEY_VMAC,
     KEY_NOTIFY,
     KEY_COUNT
 };
@@ -25,6 +26,7 @@ void config_set_defaults(struct tinyvrrp_config *cfg)
     cfg->priority = 100;
     cfg->advert_int = 1;
     cfg->preempt = true;
+    cfg->vmac = true;
 }
 
 static char *trim(char *text)
@@ -92,6 +94,9 @@ static int key_lookup(const char *key)
     }
     if (strcmp(key, "vip") == 0) {
         return KEY_VIP;
+    }
+    if (strcmp(key, "vmac") == 0) {
+        return KEY_VMAC;
     }
     if (strcmp(key, "notify") == 0) {
         return KEY_NOTIFY;
@@ -239,6 +244,13 @@ static bool apply_key(struct tinyvrrp_config *cfg, int key, const char *value,
             fprintf(stderr, "tinyvrrpd: %s:%u: invalid vip\n", path, line_no);
             return false;
         }
+        return true;
+    case KEY_VMAC:
+        if (strcmp(value, "0") != 0 && strcmp(value, "1") != 0) {
+            fprintf(stderr, "tinyvrrpd: %s:%u: vmac must be 0 or 1\n", path, line_no);
+            return false;
+        }
+        cfg->vmac = value[0] == '1';
         return true;
     case KEY_NOTIFY:
         if (value[0] != '/' || strlen(value) >= TINYVRRP_NOTIFY_MAX) {

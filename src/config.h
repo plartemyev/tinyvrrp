@@ -15,6 +15,7 @@ struct tinyvrrp_config {
     uint8_t priority;
     uint8_t advert_int;
     bool preempt;
+    bool vmac;
     uint32_t vip;
     uint8_t vip_prefix;
     bool has_notify;

@@ -1,8 +1,9 @@
 # tinyvrrp specification
 
 Status: draft 2 — 2026-12-23. Baseline implemented and field-tested; shared
-virtual-MAC support is the next required implementation milestone (see §3.1).
-See README.md for build/test status.
+virtual-MAC support (§3.1) implemented and field-validated with RouterOS
+7.25.2 and OpenWrt 25.12.6/25.12.7 (`ath79/mips_24kc`, `kmod-macvlan`),
+including an attended `owut` sysupgrade. See README.md for build/test status.
 
 The key words MUST, MUST NOT, SHOULD, SHOULD NOT and MAY are to be interpreted
 as described in RFC 2119.
@@ -210,6 +211,21 @@ Package name: `tinyvrrp`. Layout in the OpenWrt packages feed (provided under
   `kmod-macvlan` (or equivalent kernel facility).
 - Sample notify script for DHCP is provided as documentation/example where
   appropriate; it is operator policy, not part of the daemon.
+- With `vmac=1`, the OpenWrt `fw4` LAN zone MUST match the virtual-MAC
+  interface (for example `list device 'tv+'`, since the interface name embeds
+  the parent ifindex and changes across sysupgrades). The daemon MUST NOT edit
+  firewall rules; this requirement MUST be documented for operators. Without
+  it, VIP input/forwarding on the macvlan is rejected by the default firewall.
+- Config persistence: UCI files under `/etc/config/` are preserved by
+  sysupgrade; custom hook files outside `/etc/config/` MUST be listed in
+  `/etc/sysupgrade.conf` (and `/etc/sysupgrade.conf` itself listed there) to
+  survive future upgrades.
+- Package persistence: installed overlay packages are not preserved by stock
+  sysupgrade. `kmod-macvlan` MUST be built into the target image for the target
+  kernel (attended sysupgrade/`owut` or custom image), or reinstalled matching
+  the new kernel; a local `tinyvrrp` package not present in a feed must be
+  excluded from the ASU build (`owut ... -r tinyvrrp`) and reinstalled after
+  reboot, or supplied via a feed/custom image.
 
 ## 7. Safety and operational requirements
 
@@ -233,7 +249,8 @@ Package name: `tinyvrrp`. Layout in the OpenWrt packages feed (provided under
   DHCP server can offer bogus leases to production clients.
 - With shared vMAC enabled, the VIP MUST live on the virtual-MAC interface and
   the physical parent interface MUST NOT answer ARP for the VIP using its
-  physical MAC.
+  physical MAC. On OpenWrt the LAN firewall zone must include the `tv+` vMAC
+  interface pattern or VIP traffic will be rejected.
 - Limit of protocol: VRRP cannot detect a non-VRRP host that statically owns
   the VIP; that is an operational misconfiguration.
 
@@ -262,6 +279,13 @@ Host tests:
 - Shared-vMAC handback test: a client's `VIP -> vMAC` neighbor entry remains
   valid through MASTER -> BACKUP -> MASTER with no backup hairpin/redirect;
   verify `vmac=0` legacy fallback still works.
+- OpenWrt `fw4` field test with the `tv+` device in the LAN zone: VIP ping,
+  DNS on the VIP, forwarding/NAT, DHCP, notification hook and Wi-Fi toggle all
+  work with `vmac=1`; daemon stop/restart removes/recreates the macvlan cleanly.
+- Attended sysupgrade field test: configs/hook restored, `kmod-macvlan`
+  matching the new kernel present from the image, local `tinyvrrp` excluded
+  from the ASU build and reinstalled afterward, service returns to BACKUP, and
+  failover/handback passes again.
 
 OpenWrt and interoperability:
 
@@ -288,9 +312,11 @@ OpenWrt and interoperability:
 
 ## 10. Open issues / future work
 
-- Implement shared virtual-MAC support (§3.1) and validate it with RouterOS
-  and OpenWrt `br-lan`/`kmod-macvlan`; determine whether a macvlan or a
-  veth/bridge arrangement is the most reliable on ath79 OpenWrt.
+- Shared virtual-MAC support (§3.1) is implemented and field-validated with
+  RouterOS and OpenWrt `br-lan`/`kmod-macvlan`; decide whether the OpenWrt
+  integration should document or automatically add the `tv+` firewall zone
+  device, and whether a feed/custom image should carry `tinyvrrp` for
+  attended-sysupgrade persistence.
 - Measure and document handback timing and DHCP/DNS behavior with the RouterOS
   `on-master`/`on-backup`/`on-fail` hooks; the tested hooks manage `dhcp1`, and
   `dhcp.lan.force=1` is needed on the OpenWrt dnsmasq side for graceful

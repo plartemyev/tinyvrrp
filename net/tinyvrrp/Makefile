@@ -3,12 +3,12 @@
 include $(TOPDIR)/rules.mk
 
 PKG_NAME:=tinyvrrp
-PKG_VERSION:=0.1.0
+PKG_VERSION:=0.2.0
 PKG_RELEASE:=1
 
 PKG_SOURCE:=tinyvrrp-$(PKG_VERSION).tar.gz
 PKG_SOURCE_URL:=https://github.com/plartemyev/tinyvrrp/releases/download/v$(PKG_VERSION)
-PKG_HASH:=0eaba4089580b4b35f413bc3370b9c3198d60ac82c9af476710da887c5fc286a
+PKG_HASH:=fca67ad5475bf016d171819887d746f6dceb0f9a4dc249c41ffa1bf91152a8bd
 PKG_LICENSE:=GPL-2.0-only
 PKG_LICENSE_FILES:=LICENSE
 PKG_MAINTAINER:=Pavel Artemev <a@pavel.bz>
@@ -19,6 +19,7 @@ define Package/tinyvrrp
   SECTION:=net
   CATEGORY:=Network
   TITLE:=Tiny VRRPv3 IPv4 speaker
+  DEPENDS:=+kmod-macvlan
 endef
 
 define Package/tinyvrrp/description

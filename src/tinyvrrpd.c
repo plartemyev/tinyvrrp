@@ -7,6 +7,7 @@
 #include <fcntl.h>
 #include <linux/if_addr.h>
 #include <linux/if_ether.h>
+#include <linux/if_link.h>
 #include <linux/if_packet.h>
 #include <linux/netlink.h>
 #include <linux/rtnetlink.h>
@@ -39,11 +40,36 @@
 #define NETLINK_DUMP_BUF 8192u
 #define NETLINK_DUMP_MAX_POLLS 512u
 #define VIP_PREFIX_MAX 32u
+#define FILE_PATH_MAX 128u
+#define NL_ATTR_BUF 256u
 
 struct iface_info {
     int ifindex;
     uint8_t mac[6];
     uint32_t ipv4;
+};
+
+struct sysctl_state {
+    bool changed;
+    char saved[8];
+};
+
+struct vmac_runtime {
+    char name[IFNAMSIZ];
+    int ifindex;
+    struct sysctl_state parent_arp_ignore;
+    struct sysctl_state parent_arp_announce;
+    struct sysctl_state vif_arp_ignore;
+};
+
+struct daemon_state {
+    const struct tinyvrrp_config *cfg;
+    struct iface_info send_ifc;
+    const char *vip_ifname;
+    struct vmac_runtime vmac;
+    int vrrp_rx_fd;
+    int vrrp_tx_fd;
+    int garp_fd;
 };
 
 static bool g_foreground = true;
@@ -184,6 +210,159 @@ static bool resolve_interface(const char *name, struct iface_info *out)
     return true;
 }
 
+static bool get_interface_mac(const char *name, uint8_t mac[6])
+{
+    const int fd = socket(AF_INET, SOCK_DGRAM | SOCK_CLOEXEC, 0);
+    if (fd < 0) {
+        log_msg(LOG_ERR, "socket failed: %s", strerror(errno));
+        return false;
+    }
+    struct ifreq ifr;
+    bool ok = false;
+    if (ifreq_name(&ifr, name) && ioctl(fd, SIOCGIFHWADDR, &ifr) == 0 &&
+        ifr.ifr_hwaddr.sa_family == ARPHRD_ETHER) {
+        memcpy(mac, ifr.ifr_hwaddr.sa_data, 6u);
+        ok = true;
+    }
+    (void)close(fd);
+    return ok;
+}
+
+static bool read_uint_file(const char *path, unsigned *out)
+{
+    if (path == nullptr || out == nullptr) {
+        return false;
+    }
+    FILE *file = fopen(path, "r");
+    if (file == nullptr) {
+        return false;
+    }
+    char buffer[32];
+    const bool read_ok = fgets(buffer, (int)sizeof(buffer), file) != nullptr;
+    (void)fclose(file);
+    if (!read_ok) {
+        return false;
+    }
+    unsigned value = 0;
+    bool have_digit = false;
+    for (size_t i = 0; i < sizeof(buffer) && buffer[i] != '\0'; i++) {
+        const char c = buffer[i];
+        if (c >= '0' && c <= '9' && value <= 100000000u) {
+            value = value * 10u + (unsigned)(c - '0');
+            have_digit = true;
+            continue;
+        }
+        if (have_digit) {
+            *out = value;
+            return true;
+        }
+        if (c != ' ' && c != '\t' && c != '\r' && c != '\n') {
+            return false;
+        }
+    }
+    if (!have_digit) {
+        return false;
+    }
+    *out = value;
+    return true;
+}
+
+static bool write_text_file(const char *path, const char *text)
+{
+    const int fd = open(path, O_WRONLY | O_CLOEXEC);
+    if (fd < 0) {
+        return false;
+    }
+    const size_t len = strlen(text);
+    const ssize_t written = write(fd, text, len);
+    const int close_result = close(fd);
+    return written == (ssize_t)len && close_result == 0;
+}
+
+static void vrrp_vmac_address(uint8_t vrid, uint8_t mac[6])
+{
+    mac[0] = 0x00u;
+    mac[1] = 0x00u;
+    mac[2] = 0x5eu;
+    mac[3] = 0x00u;
+    mac[4] = 0x01u;
+    mac[5] = vrid;
+}
+
+static bool format_vmac_ifname(int parent_ifindex, uint8_t vrid,
+                               char *buffer, size_t cap)
+{
+    if (buffer == nullptr || cap == 0u || parent_ifindex <= 0) {
+        return false;
+    }
+    const int written = snprintf(buffer, cap, "tv%08x%02x",
+                                 (unsigned)parent_ifindex, (unsigned)vrid);
+    if (written < 0 || (size_t)written >= cap || (size_t)written >= IFNAMSIZ) {
+        buffer[0] = '\0';
+        return false;
+    }
+    return true;
+}
+
+static bool sysctl_path(const char *ifname, const char *key,
+                        char *path, size_t cap)
+{
+    const int written = snprintf(path, cap,
+                                 "/proc/sys/net/ipv4/conf/%s/%s", ifname, key);
+    return written > 0 && (size_t)written < cap;
+}
+
+static bool sysctl_raise(const char *ifname, const char *key, unsigned minimum,
+                         const char *value, struct sysctl_state *state)
+{
+    if (state != nullptr) {
+        state->changed = false;
+        state->saved[0] = '\0';
+    }
+    char path[FILE_PATH_MAX];
+    if (!sysctl_path(ifname, key, path, sizeof(path))) {
+        log_msg(LOG_ERR, "failed to build sysctl path for %s/%s", ifname, key);
+        return false;
+    }
+    unsigned current = 0;
+    if (!read_uint_file(path, &current)) {
+        log_msg(LOG_ERR, "failed to read %s", path);
+        return false;
+    }
+    if (current >= minimum) {
+        return true;
+    }
+    if (state == nullptr) {
+        return false;
+    }
+    const int written = snprintf(state->saved, sizeof(state->saved), "%u\n",
+                                 current);
+    if (written <= 0 || (size_t)written >= sizeof(state->saved)) {
+        return false;
+    }
+    if (!write_text_file(path, value)) {
+        log_msg(LOG_ERR, "failed to set %s: %s", path, strerror(errno));
+        return false;
+    }
+    state->changed = true;
+    return true;
+}
+
+static void sysctl_restore(const char *ifname, const char *key,
+                           const struct sysctl_state *state)
+{
+    if (state == nullptr || !state->changed || state->saved[0] == '\0') {
+        return;
+    }
+    char path[FILE_PATH_MAX];
+    if (!sysctl_path(ifname, key, path, sizeof(path))) {
+        return;
+    }
+    if (!write_text_file(path, state->saved)) {
+        log_msg(LOG_WARNING, "failed to restore %s: %s", path, strerror(errno));
+    }
+}
+
 static bool set_sockopt_int(int fd, int level, int option, int value, const char *label)
 {
     if (setsockopt(fd, level, option, &value, sizeof(value)) != 0) {
@@ -227,6 +406,38 @@ static int open_vrrp_socket(const char *ifname, int ifindex, uint32_t local_ip)
     if (setsockopt(fd, IPPROTO_IP, IP_MULTICAST_IF,
                    &membership, sizeof(membership)) != 0) {
         log_msg(LOG_ERR, "IP_MULTICAST_IF failed: %s", strerror(errno));
+        (void)close(fd);
+        return -1;
+    }
+    const int flags = fcntl(fd, F_GETFL, 0);
+    if (flags < 0 || fcntl(fd, F_SETFL, flags | O_NONBLOCK) != 0) {
+        log_msg(LOG_ERR, "fcntl O_NONBLOCK failed: %s", strerror(errno));
+        (void)close(fd);
+        return -1;
+    }
+    return fd;
+}
+
+static int open_vrrp_tx_socket(const char *ifname)
+{
+    const int fd = socket(AF_INET, SOCK_RAW | SOCK_CLOEXEC, VRRP_IP_PROTOCOL);
+    if (fd < 0) {
+        log_msg(LOG_ERR, "VRRP transmit socket failed: %s", strerror(errno));
+        return -1;
+    }
+    if (setsockopt(fd, SOL_SOCKET, SO_BINDTODEVICE, ifname,
+                   (socklen_t)strlen(ifname) + 1u) != 0) {
+        log_msg(LOG_ERR, "VRRP transmit SO_BINDTODEVICE failed: %s",
+                strerror(errno));
+        (void)close(fd);
+        return -1;
+    }
+    if (!set_sockopt_int(fd, IPPROTO_IP, IP_HDRINCL, 1, "IP_HDRINCL") ||
+        !set_sockopt_int(fd, IPPROTO_IP, IP_TTL, 255, "IP_TTL") ||
+        !set_sockopt_int(fd, IPPROTO_IP, IP_MULTICAST_TTL, 255,
+                         "IP_MULTICAST_TTL") ||
+        !set_sockopt_int(fd, IPPROTO_IP, IP_MULTICAST_LOOP, 0,
+                         "IP_MULTICAST_LOOP")) {
         (void)close(fd);
         return -1;
     }
@@ -503,6 +714,444 @@ static int netlink_open_route(void)
     return fd;
 }
 
+static bool netlink_addattr(struct nlmsghdr *hdr, size_t maxlen, int type,
+                            const void *data, size_t len)
+{
+    if (hdr == nullptr) {
+        return false;
+    }
+    const size_t attr_len = RTA_LENGTH(len);
+    const size_t offset = NLMSG_ALIGN(hdr->nlmsg_len);
+    const size_t newlen = offset + RTA_ALIGN(attr_len);
+    if (newlen > maxlen) {
+        return false;
+    }
+    struct rtattr *rta = (struct rtattr *)((char *)hdr + offset);
+    rta->rta_type = (unsigned short)type;
+    rta->rta_len = (unsigned short)attr_len;
+    if (len > 0u && data != nullptr) {
+        memcpy(RTA_DATA(rta), data, len);
+    }
+    hdr->nlmsg_len = (unsigned int)newlen;
+    return true;
+}
+
+static struct rtattr *netlink_nest_start(struct nlmsghdr *hdr, size_t maxlen,
+                                         int type)
+{
+    const size_t offset = NLMSG_ALIGN(hdr->nlmsg_len);
+    if (!netlink_addattr(hdr, maxlen, type, nullptr, 0u)) {
+        return nullptr;
+    }
+    return (struct rtattr *)((char *)hdr + offset);
+}
+
+static void netlink_nest_end(struct nlmsghdr *hdr, struct rtattr *nest)
+{
+    if (hdr == nullptr || nest == nullptr) {
+        return;
+    }
+    nest->rta_len = (unsigned short)((char *)hdr + hdr->nlmsg_len -
+                                     (char *)nest);
+}
+
+static bool netlink_wait_ack(int fd)
+{
+    bool done = false;
+    bool ok = false;
+    uint8_t buffer[NETLINK_DUMP_BUF];
+    for (unsigned poll_count = 0;
+         !done && poll_count < NETLINK_DUMP_MAX_POLLS; poll_count++) {
+        struct pollfd descriptor;
+        descriptor.fd = fd;
+        descriptor.events = POLLIN;
+        descriptor.revents = 0;
+        const int ready = poll(&descriptor, 1, (int)CHILD_TIMEOUT_MS);
+        if (ready < 0) {
+            if (errno == EINTR) {
+                continue;
+            }
+            log_msg(LOG_ERR, "netlink poll failed: %s", strerror(errno));
+            return false;
+        }
+        if (ready == 0) {
+            log_msg(LOG_ERR, "netlink acknowledgement timed out");
+            return false;
+        }
+        const ssize_t received = recv(fd, buffer, sizeof(buffer), 0);
+        if (received <= 0) {
+            if (received < 0 && errno == EINTR) {
+                continue;
+            }
+            if (received < 0) {
+                log_msg(LOG_ERR, "netlink receive failed: %s", strerror(errno));
+            }
+            return false;
+        }
+        size_t remaining = (size_t)received;
+        uint8_t *cursor = buffer;
+        while (remaining >= sizeof(struct nlmsghdr)) {
+            struct nlmsghdr *nh = (struct nlmsghdr *)cursor;
+            if (nh->nlmsg_len < sizeof(struct nlmsghdr) ||
+                nh->nlmsg_len > remaining) {
+                break;
+            }
+            if (nh->nlmsg_type == NLMSG_ERROR) {
+                if (nh->nlmsg_len < NLMSG_LENGTH(sizeof(struct nlmsgerr))) {
+                    log_msg(LOG_ERR, "netlink acknowledgement too short");
+                    return false;
+                }
+                const struct nlmsgerr *error = NLMSG_DATA(nh);
+                if (error->error != 0) {
+                    log_msg(LOG_ERR, "netlink request failed: %s",
+                            strerror(-error->error));
+                    return false;
+                }
+                ok = true;
+                done = true;
+                break;
+            }
+            const size_t step = NLMSG_ALIGN(nh->nlmsg_len);
+            if (step > remaining) {
+                break;
+            }
+            cursor += step;
+            remaining -= step;
+        }
+    }
+    return done && ok;
+}
+
+static bool netlink_request(struct nlmsghdr *request)
+{
+    const int fd = netlink_open_route();
+    if (fd < 0) {
+        return false;
+    }
+    request->nlmsg_flags |= NLM_F_ACK;
+    request->nlmsg_seq = 1u;
+    struct sockaddr_nl kernel;
+    memset(&kernel, 0, sizeof(kernel));
+    kernel.nl_family = AF_NETLINK;
+    bool ok = false;
+    const ssize_t sent = sendto(fd, request, request->nlmsg_len, 0,
+                                (const struct sockaddr *)&kernel,
+                                sizeof(kernel));
+    if (sent != (ssize_t)request->nlmsg_len) {
+        log_msg(LOG_ERR, "netlink request send failed: %s", strerror(errno));
+    } else {
+        ok = netlink_wait_ack(fd);
+    }
+    if (close(fd) != 0) {
+        log_msg(LOG_WARNING, "netlink close failed: %s", strerror(errno));
+    }
+    return ok;
+}
+
+static bool interface_delete(int ifindex)
+{
+    struct {
+        struct nlmsghdr hdr;
+        struct ifinfomsg info;
+    } request;
+    memset(&request, 0, sizeof(request));
+    request.hdr.nlmsg_len = NLMSG_LENGTH(sizeof(request.info));
+    request.hdr.nlmsg_type = RTM_DELLINK;
+    request.hdr.nlmsg_flags = NLM_F_REQUEST;
+    request.info.ifi_family = AF_UNSPEC;
+    request.info.ifi_index = ifindex;
+    return netlink_request(&request.hdr);
+}
+
+static void cleanup_vmac_runtime(struct vmac_runtime *runtime,
+                                 const char *parent)
+{
+    if (runtime == nullptr) {
+        return;
+    }
+    if (runtime->ifindex > 0 && runtime->name[0] != '\0') {
+        sysctl_restore(runtime->name, "arp_ignore",
+                       &runtime->vif_arp_ignore);
+        if (!interface_delete(runtime->ifindex)) {
+            log_msg(LOG_WARNING, "failed to remove virtual-MAC interface %s",
+                    runtime->name);
+        } else {
+            log_msg(LOG_INFO, "removed virtual-MAC interface %s",
+                    runtime->name);
+        }
+        runtime->ifindex = 0;
+    }
+    sysctl_restore(parent, "arp_ignore", &runtime->parent_arp_ignore);
+    sysctl_restore(parent, "arp_announce", &runtime->parent_arp_announce);
+}
+
+static bool macvlan_set_up(int ifindex)
+{
+    struct {
+        struct nlmsghdr hdr;
+        struct ifinfomsg info;
+    } request;
+    memset(&request, 0, sizeof(request));
+    request.hdr.nlmsg_len = NLMSG_LENGTH(sizeof(request.info));
+    request.hdr.nlmsg_type = RTM_NEWLINK;
+    request.hdr.nlmsg_flags = NLM_F_REQUEST;
+    request.info.ifi_family = AF_UNSPEC;
+    request.info.ifi_index = ifindex;
+    request.info.ifi_flags = IFF_UP;
+    request.info.ifi_change = IFF_UP;
+    return netlink_request(&request.hdr);
+}
+
+static bool macvlan_create(int parent_ifindex, const char *name,
+                           const uint8_t mac[6], int *out_ifindex)
+{
+    struct {
+        struct nlmsghdr hdr;
+        struct ifinfomsg info;
+        char attrs[NL_ATTR_BUF];
+    } request;
+    memset(&request, 0, sizeof(request));
+    request.hdr.nlmsg_len = NLMSG_LENGTH(sizeof(request.info));
+    request.hdr.nlmsg_type = RTM_NEWLINK;
+    request.hdr.nlmsg_flags = NLM_F_REQUEST | NLM_F_CREATE | NLM_F_EXCL;
+    request.info.ifi_family = AF_UNSPEC;
+    const uint32_t parent = (uint32_t)parent_ifindex;
+    const uint32_t mode = MACVLAN_MODE_BRIDGE;
+    const size_t name_len = strlen(name) + 1u;
+    bool ok = netlink_addattr(&request.hdr, sizeof(request), IFLA_IFNAME,
+                              name, name_len) &&
+              netlink_addattr(&request.hdr, sizeof(request), IFLA_LINK,
+                              &parent, sizeof(parent)) &&
+              netlink_addattr(&request.hdr, sizeof(request), IFLA_ADDRESS,
+                              mac, 6u);
+    struct rtattr *linkinfo = nullptr;
+    struct rtattr *infodata = nullptr;
+    if (ok) {
+        linkinfo = netlink_nest_start(&request.hdr, sizeof(request),
+                                      IFLA_LINKINFO);
+        ok = linkinfo != nullptr;
+    }
+    if (ok) {
+        ok = netlink_addattr(&request.hdr, sizeof(request), IFLA_INFO_KIND,
+                             "macvlan", sizeof("macvlan"));
+    }
+    if (ok) {
+        infodata = netlink_nest_start(&request.hdr, sizeof(request),
+                                      IFLA_INFO_DATA);
+        ok = infodata != nullptr;
+    }
+    if (ok) {
+        ok = netlink_addattr(&request.hdr, sizeof(request), IFLA_MACVLAN_MODE,
+                             &mode, sizeof(mode));
+    }
+    if (infodata != nullptr) {
+        netlink_nest_end(&request.hdr, infodata);
+    }
+    if (linkinfo != nullptr) {
+        netlink_nest_end(&request.hdr, linkinfo);
+    }
+    if (!ok) {
+        log_msg(LOG_ERR, "failed to build macvlan request for %s", name);
+        return false;
+    }
+    if (!netlink_request(&request.hdr)) {
+        log_msg(LOG_ERR, "failed to create macvlan %s on parent index %d",
+                name, parent_ifindex);
+        return false;
+    }
+    const int ifindex = (int)if_nametoindex(name);
+    if (ifindex <= 0) {
+        log_msg(LOG_ERR, "created interface %s is not visible", name);
+        return false;
+    }
+    if (out_ifindex != nullptr) {
+        *out_ifindex = ifindex;
+    }
+    return true;
+}
+
+static void disable_interface_ipv6(const char *ifname)
+{
+    char path[FILE_PATH_MAX];
+    const int written = snprintf(path, sizeof(path),
+                                 "/proc/sys/net/ipv6/conf/%s/disable_ipv6",
+                                 ifname);
+    if (written <= 0 || (size_t)written >= sizeof(path)) {
+        return;
+    }
+    unsigned current = 0;
+    if (!read_uint_file(path, &current)) {
+        return;
+    }
+    if (current == 1u) {
+        return;
+    }
+    if (!write_text_file(path, "1\n")) {
+        log_msg(LOG_WARNING, "failed to disable IPv6 on %s: %s",
+                ifname, strerror(errno));
+    }
+}
+
+static bool prepare_vmac_interface(const char *parent, int parent_ifindex,
+                                   uint8_t vrid, const uint8_t vmac[6],
+                                   char *name, size_t cap, int *out_ifindex)
+{
+    if (!format_vmac_ifname(parent_ifindex, vrid, name, cap)) {
+        log_msg(LOG_ERR, "failed to format virtual-MAC interface name");
+        return false;
+    }
+    const unsigned existing = if_nametoindex(name);
+    if (existing != 0u) {
+        char path[FILE_PATH_MAX];
+        const int written = snprintf(path, sizeof(path),
+                                     "/sys/class/net/%s/iflink", name);
+        unsigned iflink = 0;
+        uint8_t existing_mac[6];
+        const bool stale =
+            written > 0 && (size_t)written < sizeof(path) &&
+            read_uint_file(path, &iflink) &&
+            (int)iflink == parent_ifindex &&
+            get_interface_mac(name, existing_mac) &&
+            memcmp(existing_mac, vmac, 6u) == 0;
+        if (!stale) {
+            log_msg(LOG_ERR, "interface %s exists and is not a stale "
+                    "tinyvrrp macvlan on %s", name, parent);
+            return false;
+        }
+        if (!interface_delete((int)existing)) {
+            log_msg(LOG_ERR, "failed to remove stale interface %s", name);
+            return false;
+        }
+        log_msg(LOG_INFO, "removed stale virtual-MAC interface %s", name);
+    }
+    if (!macvlan_create(parent_ifindex, name, vmac, out_ifindex)) {
+        log_msg(LOG_ERR, "failed to create virtual-MAC interface %s on %s",
+                name, parent);
+        return false;
+    }
+    disable_interface_ipv6(name);
+    const int ifindex = out_ifindex != nullptr ? *out_ifindex : 0;
+    if (ifindex <= 0 || !macvlan_set_up(ifindex)) {
+        log_msg(LOG_ERR, "failed to bring up virtual-MAC interface %s", name);
+        if (ifindex > 0) {
+            (void)interface_delete(ifindex);
+            *out_ifindex = 0;
+        }
+        return false;
+    }
+    uint8_t actual[6];
+    if (!get_interface_mac(name, actual) ||
+        memcmp(actual, vmac, 6u) != 0) {
+        log_msg(LOG_ERR, "virtual-MAC interface %s has unexpected MAC", name);
+        if (out_ifindex != nullptr && *out_ifindex > 0) {
+            (void)interface_delete(*out_ifindex);
+            *out_ifindex = 0;
+        }
+        return false;
+    }
+    log_msg(LOG_INFO, "created virtual-MAC interface %s (%02x:%02x:%02x:"
+            "%02x:%02x:%02x)", name, vmac[0], vmac[1], vmac[2], vmac[3],
+            vmac[4], vmac[5]);
+    return true;
+}
+
+static void daemon_state_close(struct daemon_state *state)
+{
+    if (state == nullptr) {
+        return;
+    }
+    if (state->vrrp_tx_fd >= 0 && state->vrrp_tx_fd != state->vrrp_rx_fd) {
+        (void)close(state->vrrp_tx_fd);
+    }
+    if (state->vrrp_rx_fd >= 0) {
+        (void)close(state->vrrp_rx_fd);
+    }
+    if (state->garp_fd >= 0) {
+        (void)close(state->garp_fd);
+    }
+    state->vrrp_rx_fd = -1;
+    state->vrrp_tx_fd = -1;
+    state->garp_fd = -1;
+    if (state->cfg != nullptr) {
+        cleanup_vmac_runtime(&state->vmac, state->cfg->interface);
+    }
+}
+
+static bool setup_vmac_for_state(struct daemon_state *state,
+                                 const struct iface_info *parent)
+{
+    const struct tinyvrrp_config *cfg = state->cfg;
+    uint8_t vmac_mac[6];
+    vrrp_vmac_address(cfg->vrid, vmac_mac);
+    if (!sysctl_raise(cfg->interface, "arp_ignore", 1u, "1\n",
+                      &state->vmac.parent_arp_ignore) ||
+        !sysctl_raise(cfg->interface, "arp_announce", 2u, "2\n",
+                      &state->vmac.parent_arp_announce) ||
+        !prepare_vmac_interface(cfg->interface, parent->ifindex, cfg->vrid,
+                                vmac_mac, state->vmac.name,
+                                sizeof(state->vmac.name),
+                                &state->vmac.ifindex) ||
+        !sysctl_raise(state->vmac.name, "arp_ignore", 1u, "1\n",
+                      &state->vmac.vif_arp_ignore)) {
+        log_msg(LOG_ERR, "shared virtual-MAC setup failed");
+        return false;
+    }
+    state->send_ifc.ifindex = state->vmac.ifindex;
+    memcpy(state->send_ifc.mac, vmac_mac, sizeof(state->send_ifc.mac));
+    state->vip_ifname = state->vmac.name;
+    return true;
+}
+
+static bool daemon_state_init(struct daemon_state *state,
+                              const struct tinyvrrp_config *cfg)
+{
+    memset(state, 0, sizeof(*state));
+    state->cfg = cfg;
+    state->vrrp_rx_fd = -1;
+    state->vrrp_tx_fd = -1;
+    state->garp_fd = -1;
+    struct iface_info parent;
+    if (!resolve_interface(cfg->interface, &parent)) {
+        return false;
+    }
+    char vip_text[16];
+    if (!format_ipv4(cfg->vip, vip_text, sizeof(vip_text))) {
+        log_msg(LOG_ERR, "failed to format VIP address");
+        return false;
+    }
+    if (parent.ipv4 == cfg->vip) {
+        log_msg(LOG_ERR, "VIP %s equals the interface primary IPv4 address",
+                vip_text);
+        return false;
+    }
+    state->send_ifc = parent;
+    state->vip_ifname = cfg->interface;
+    if (cfg->vmac && !setup_vmac_for_state(state, &parent)) {
+        daemon_state_close(state);
+        return false;
+    }
+    state->vrrp_rx_fd = open_vrrp_socket(cfg->interface, parent.ifindex,
+                                         parent.ipv4);
+    if (state->vrrp_rx_fd < 0) {
+        daemon_state_close(state);
+        return false;
+    }
+    state->vrrp_tx_fd = state->vrrp_rx_fd;
+    if (cfg->vmac) {
+        state->vrrp_tx_fd = open_vrrp_tx_socket(state->vip_ifname);
+        if (state->vrrp_tx_fd < 0) {
+            daemon_state_close(state);
+            return false;
+        }
+    }
+    state->garp_fd = open_garp_socket();
+    if (state->garp_fd < 0 || !install_signal_handlers()) {
+        daemon_state_close(state);
+        return false;
+    }
+    return true;
+}
+
 static bool netlink_send_address_dump(int fd)
 {
     struct {
@@ -665,28 +1314,28 @@ static bool collect_vip_prefixes(int ifindex, uint32_t vip,
     return ok;
 }
 
-static bool vip_remove_cidr(const struct tinyvrrp_config *cfg, char *cidr,
+static bool vip_remove_cidr(const char *ifname, char *cidr,
                             bool report_failure)
 {
     char *const argv[] = {
         (char *)"ip", (char *)"addr", (char *)"del", cidr,
-        (char *)"dev", (char *)cfg->interface, nullptr
+        (char *)"dev", (char *)ifname, nullptr
     };
     const int result = run_command(argv, !report_failure);
     if (result == 0) {
-        log_msg(LOG_INFO, "removed VIP %s from %s", cidr, cfg->interface);
+        log_msg(LOG_INFO, "removed VIP %s from %s", cidr, ifname);
         return true;
     }
     if (report_failure) {
         log_msg(LOG_ERR, "failed to remove VIP %s from %s (status %d)",
-                cidr, cfg->interface, result);
+                cidr, ifname, result);
     } else {
-        log_msg(LOG_INFO, "no stale VIP %s on %s", cidr, cfg->interface);
+        log_msg(LOG_INFO, "no stale VIP %s on %s", cidr, ifname);
     }
     return false;
 }
 
-static bool vip_add(const struct tinyvrrp_config *cfg)
+static bool vip_add(const struct tinyvrrp_config *cfg, const char *ifname)
 {
     char cidr[24];
     if (!format_cidr(cfg->vip, cfg->vip_prefix, cidr, sizeof(cidr))) {
@@ -696,19 +1345,20 @@ static bool vip_add(const struct tinyvrrp_config *cfg)
     /* noprefixroute keeps the kernel from changing the main routing table. */
     char *const argv[] = {
         (char *)"ip", (char *)"addr", (char *)"add", cidr,
-        (char *)"dev", (char *)cfg->interface, (char *)"noprefixroute", nullptr
+        (char *)"dev", (char *)ifname, (char *)"noprefixroute", nullptr
     };
     const int result = run_command(argv, false);
     if (result != 0) {
         log_msg(LOG_ERR, "failed to add VIP %s on %s (status %d)",
-                cidr, cfg->interface, result);
+                cidr, ifname, result);
         return false;
     }
-    log_msg(LOG_INFO, "added VIP %s on %s", cidr, cfg->interface);
+    log_msg(LOG_INFO, "added VIP %s on %s", cidr, ifname);
     return true;
 }
 
-static bool vip_remove(const struct tinyvrrp_config *cfg, bool report_failure)
+static bool vip_remove(const struct tinyvrrp_config *cfg, const char *ifname,
+                       bool report_failure)
 {
     char configured_cidr[24];
     if (!format_cidr(cfg->vip, cfg->vip_prefix, configured_cidr,
@@ -718,24 +1368,24 @@ static bool vip_remove(const struct tinyvrrp_config *cfg, bool report_failure)
     }
     struct vip_prefix_set prefixes;
     memset(&prefixes, 0, sizeof(prefixes));
-    const unsigned ifindex = if_nametoindex(cfg->interface);
+    const unsigned ifindex = if_nametoindex(ifname);
     bool collected = false;
     if (ifindex != 0u) {
         collected = collect_vip_prefixes((int)ifindex, cfg->vip, &prefixes);
     } else {
         log_msg(LOG_WARNING, "interface %s index lookup failed: %s",
-                cfg->interface, strerror(errno));
+                ifname, strerror(errno));
     }
     if (prefixes.count == 0u) {
         if (!collected) {
-            return vip_remove_cidr(cfg, configured_cidr, report_failure);
+            return vip_remove_cidr(ifname, configured_cidr, report_failure);
         }
         if (report_failure) {
             log_msg(LOG_ERR, "failed to remove VIP %s from %s (not present)",
-                    configured_cidr, cfg->interface);
+                    configured_cidr, ifname);
         } else {
             log_msg(LOG_INFO, "no stale VIP %s on %s",
-                    configured_cidr, cfg->interface);
+                    configured_cidr, ifname);
         }
         return false;
     }
@@ -746,7 +1396,7 @@ static bool vip_remove(const struct tinyvrrp_config *cfg, bool report_failure)
             log_msg(LOG_ERR, "failed to format stale VIP address");
             continue;
         }
-        if (vip_remove_cidr(cfg, cidr, true)) {
+        if (vip_remove_cidr(ifname, cidr, true)) {
             any_removed = true;
         }
     }
@@ -792,31 +1442,34 @@ static void run_notify(const struct tinyvrrp_config *cfg, const char *state)
     }
 }
 
-static void release_vip_and_notify(const struct tinyvrrp_config *cfg)
+static void release_vip_and_notify(const struct tinyvrrp_config *cfg,
+                                   const char *ifname)
 {
     run_notify(cfg, "BACKUP");
-    (void)vip_remove(cfg, true);
+    (void)vip_remove(cfg, ifname, true);
 }
 
-static bool enter_master(int vrrp_fd, int garp_fd,
+static bool enter_master(int vrrp_tx_fd, int garp_fd,
                          const struct tinyvrrp_config *cfg,
                          const struct iface_info *ifc,
+                         const char *vip_ifname,
                          struct vrrp_machine *machine)
 {
-    if (!vip_add(cfg)) {
+    if (!vip_add(cfg, vip_ifname)) {
         log_msg(LOG_ERR, "VIP add failed; not claiming MASTER");
         vrrp_machine_takeover_failed(machine, now_ms());
         return false;
     }
-    (void)send_advert(vrrp_fd, ifc, cfg, cfg->priority);
+    (void)send_advert(vrrp_tx_fd, ifc, cfg, cfg->priority);
     (void)send_garp(garp_fd, ifc, cfg);
     run_notify(cfg, "MASTER");
     return true;
 }
 
-static void handle_packet(const uint8_t *data, size_t len, int vrrp_fd,
+static void handle_packet(const uint8_t *data, size_t len, int vrrp_tx_fd,
                           const struct tinyvrrp_config *cfg,
                           const struct iface_info *ifc,
+                          const char *vip_ifname,
                           struct vrrp_machine *machine)
 {
     struct vrrp_advert advert;
@@ -830,7 +1483,7 @@ static void handle_packet(const uint8_t *data, size_t len, int vrrp_fd,
     const unsigned action = vrrp_machine_on_advert(
         machine, advert.priority, advert.src_ip, now_ms());
     if ((action & VRRP_ACT_SEND_ADVERT) != 0u) {
-        (void)send_advert(vrrp_fd, ifc, cfg, cfg->priority);
+        (void)send_advert(vrrp_tx_fd, ifc, cfg, cfg->priority);
     }
     if ((action & VRRP_ACT_TO_BACKUP) != 0u) {
         char source[16];
@@ -839,17 +1492,19 @@ static void handle_packet(const uint8_t *data, size_t len, int vrrp_fd,
         }
         log_msg(LOG_NOTICE, "state MASTER -> BACKUP (advertisement prio %u from %s)",
                 (unsigned)advert.priority, source);
-        release_vip_and_notify(cfg);
+        release_vip_and_notify(cfg, vip_ifname);
     }
 }
 
-static void receive_packets(int vrrp_fd, const struct tinyvrrp_config *cfg,
+static void receive_packets(int vrrp_rx_fd, int vrrp_tx_fd,
+                            const struct tinyvrrp_config *cfg,
                             const struct iface_info *ifc,
+                            const char *vip_ifname,
                             struct vrrp_machine *machine)
 {
     for (unsigned i = 0; i < RX_BATCH_MAX; i++) {
         uint8_t buffer[VRRP_MAX_PACKET_LEN];
-        const ssize_t received = recvfrom(vrrp_fd, buffer, sizeof(buffer),
+        const ssize_t received = recvfrom(vrrp_rx_fd, buffer, sizeof(buffer),
                                           MSG_DONTWAIT, nullptr, nullptr);
         if (received < 0) {
             if (errno == EAGAIN || errno == EWOULDBLOCK) {
@@ -864,7 +1519,8 @@ static void receive_packets(int vrrp_fd, const struct tinyvrrp_config *cfg,
         if (received == 0) {
             continue;
         }
-        handle_packet(buffer, (size_t)received, vrrp_fd, cfg, ifc, machine);
+        handle_packet(buffer, (size_t)received, vrrp_tx_fd, cfg, ifc,
+                      vip_ifname, machine);
     }
 }
 
@@ -884,14 +1540,15 @@ static int compute_timeout(const struct vrrp_machine *machine, uint64_t now)
     return (int)difference;
 }
 
-static void process_timer(int vrrp_fd, int garp_fd,
+static void process_timer(int vrrp_tx_fd, int garp_fd,
                           const struct tinyvrrp_config *cfg,
                           const struct iface_info *ifc,
+                          const char *vip_ifname,
                           struct vrrp_machine *machine)
 {
     const unsigned action = vrrp_machine_on_timer(machine, now_ms());
     if ((action & VRRP_ACT_TO_MASTER) != 0u) {
-        if (enter_master(vrrp_fd, garp_fd, cfg, ifc, machine)) {
+        if (enter_master(vrrp_tx_fd, garp_fd, cfg, ifc, vip_ifname, machine)) {
             log_msg(LOG_NOTICE, "state BACKUP -> MASTER");
         } else {
             log_msg(LOG_WARNING, "failed to become MASTER; retrying in BACKUP");
@@ -899,26 +1556,27 @@ static void process_timer(int vrrp_fd, int garp_fd,
         return;
     }
     if ((action & VRRP_ACT_SEND_ADVERT) != 0u) {
-        (void)send_advert(vrrp_fd, ifc, cfg, cfg->priority);
+        (void)send_advert(vrrp_tx_fd, ifc, cfg, cfg->priority);
     }
 }
 
-static bool event_loop(int vrrp_fd, int garp_fd,
+static bool event_loop(int vrrp_rx_fd, int vrrp_tx_fd, int garp_fd,
                        const struct tinyvrrp_config *cfg,
                        const struct iface_info *ifc,
+                       const char *vip_ifname,
                        struct vrrp_machine *machine)
 {
     for (;;) {
         if (g_terminate) {
             return true;
         }
-        process_timer(vrrp_fd, garp_fd, cfg, ifc, machine);
+        process_timer(vrrp_tx_fd, garp_fd, cfg, ifc, vip_ifname, machine);
         if (g_terminate) {
             return true;
         }
         const int timeout = compute_timeout(machine, now_ms());
         struct pollfd descriptor;
-        descriptor.fd = vrrp_fd;
+        descriptor.fd = vrrp_rx_fd;
         descriptor.events = POLLIN;
         descriptor.revents = 0;
         const int ready = poll(&descriptor, 1, timeout);
@@ -933,7 +1591,8 @@ static bool event_loop(int vrrp_fd, int garp_fd,
             continue;
         }
         if ((descriptor.revents & POLLIN) != 0) {
-            receive_packets(vrrp_fd, cfg, ifc, machine);
+            receive_packets(vrrp_rx_fd, vrrp_tx_fd, cfg, ifc, vip_ifname,
+                            machine);
         }
         if ((descriptor.revents & (POLLERR | POLLHUP | POLLNVAL)) != 0) {
             log_msg(LOG_ERR, "VRRP socket error (revents 0x%x)",
@@ -943,19 +1602,20 @@ static bool event_loop(int vrrp_fd, int garp_fd,
     }
 }
 
-static void shutdown_daemon(int vrrp_fd, const struct tinyvrrp_config *cfg,
+static void shutdown_daemon(int vrrp_tx_fd, const struct tinyvrrp_config *cfg,
                             const struct iface_info *ifc,
+                            const char *vip_ifname,
                             struct vrrp_machine *machine)
 {
     const enum vrrp_state previous = machine->state;
     const unsigned action = vrrp_machine_on_shutdown(machine, now_ms());
     if ((action & VRRP_ACT_SEND_PRIO0) != 0u) {
         log_msg(LOG_NOTICE, "graceful shutdown: sending priority-0 advertisement");
-        (void)send_advert(vrrp_fd, ifc, cfg, 0);
+        (void)send_advert(vrrp_tx_fd, ifc, cfg, 0);
     }
     if ((action & VRRP_ACT_TO_BACKUP) != 0u) {
         log_msg(LOG_NOTICE, "state MASTER -> INIT (shutdown)");
-        release_vip_and_notify(cfg);
+        release_vip_and_notify(cfg, vip_ifname);
     } else {
         log_msg(LOG_NOTICE, "state %s -> INIT (shutdown)",
                 previous == VRRP_STATE_BACKUP ? "BACKUP" : "INIT");
@@ -1036,6 +1696,49 @@ static bool parse_args(int argc, char **argv, bool *foreground, const char **con
     return true;
 }
 
+static int run_daemon(const struct tinyvrrp_config *cfg, bool foreground)
+{
+    struct daemon_state state;
+    if (!daemon_state_init(&state, cfg)) {
+        return 1;
+    }
+    if (!foreground && !daemonize()) {
+        daemon_state_close(&state);
+        return 1;
+    }
+    char vip_text[16];
+    if (!format_ipv4(cfg->vip, vip_text, sizeof(vip_text))) {
+        log_msg(LOG_ERR, "failed to format VIP address");
+        daemon_state_close(&state);
+        return 1;
+    }
+    log_msg(LOG_INFO, "starting: interface=%s vrid=%u priority=%u advert_int=%u "
+            "vip=%s/%u preempt=%u vmac=%u", cfg->interface,
+            (unsigned)cfg->vrid, (unsigned)cfg->priority,
+            (unsigned)cfg->advert_int, vip_text, (unsigned)cfg->vip_prefix,
+            cfg->preempt ? 1u : 0u, cfg->vmac ? 1u : 0u);
+
+    (void)vip_remove(cfg, cfg->interface, false);
+    run_notify(cfg, "BACKUP");
+
+    struct vrrp_machine machine;
+    vrrp_machine_init(&machine, cfg->priority, cfg->advert_int, cfg->preempt,
+                      state.send_ifc.ipv4);
+    vrrp_machine_enter_backup(&machine, now_ms());
+    log_msg(LOG_NOTICE, "state INIT -> BACKUP");
+
+    const bool loop_ok = event_loop(state.vrrp_rx_fd, state.vrrp_tx_fd,
+                                    state.garp_fd, cfg, &state.send_ifc,
+                                    state.vip_ifname, &machine);
+    shutdown_daemon(state.vrrp_tx_fd, cfg, &state.send_ifc,
+                    state.vip_ifname, &machine);
+    daemon_state_close(&state);
+    if (!g_foreground) {
+        closelog();
+    }
+    return loop_ok ? 0 : 1;
+}
+
 int main(int argc, char **argv)
 {
     bool foreground = false;
@@ -1048,57 +1751,5 @@ int main(int argc, char **argv)
     if (!config_load(&cfg, config_path)) {
         return 1;
     }
-    struct iface_info ifc;
-    if (!resolve_interface(cfg.interface, &ifc)) {
-        return 1;
-    }
-    char vip_text[16];
-    if (!format_ipv4(cfg.vip, vip_text, sizeof(vip_text))) {
-        log_msg(LOG_ERR, "failed to format VIP address");
-        return 1;
-    }
-    if (ifc.ipv4 == cfg.vip) {
-        log_msg(LOG_ERR, "VIP %s equals the interface primary IPv4 address", vip_text);
-        return 1;
-    }
-    const int vrrp_fd = open_vrrp_socket(cfg.interface, ifc.ifindex, ifc.ipv4);
-    if (vrrp_fd < 0) {
-        return 1;
-    }
-    const int garp_fd = open_garp_socket();
-    if (garp_fd < 0) {
-        (void)close(vrrp_fd);
-        return 1;
-    }
-    if (!install_signal_handlers()) {
-        (void)close(vrrp_fd);
-        (void)close(garp_fd);
-        return 1;
-    }
-    if (!foreground && !daemonize()) {
-        (void)close(vrrp_fd);
-        (void)close(garp_fd);
-        return 1;
-    }
-    log_msg(LOG_INFO, "starting: interface=%s vrid=%u priority=%u advert_int=%u "
-            "vip=%s/%u preempt=%u", cfg.interface, (unsigned)cfg.vrid,
-            (unsigned)cfg.priority, (unsigned)cfg.advert_int, vip_text,
-            (unsigned)cfg.vip_prefix, cfg.preempt ? 1u : 0u);
-
-    (void)vip_remove(&cfg, false);
-    run_notify(&cfg, "BACKUP");
-
-    struct vrrp_machine machine;
-    vrrp_machine_init(&machine, cfg.priority, cfg.advert_int, cfg.preempt, ifc.ipv4);
-    vrrp_machine_enter_backup(&machine, now_ms());
-    log_msg(LOG_NOTICE, "state INIT -> BACKUP");
-
-    const bool loop_ok = event_loop(vrrp_fd, garp_fd, &cfg, &ifc, &machine);
-    shutdown_daemon(vrrp_fd, &cfg, &ifc, &machine);
-    (void)close(vrrp_fd);
-    (void)close(garp_fd);
-    if (!g_foreground) {
-        closelog();
-    }
-    return loop_ok ? 0 : 1;
+    return run_daemon(&cfg, foreground);
 }

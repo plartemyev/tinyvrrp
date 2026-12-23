@@ -6,10 +6,12 @@ A tiny VRRPv3 (IPv4) speaker for resource-constrained OpenWrt routers.
 router (for example MikroTik RouterOS) and a small OpenWrt backup router that
 cannot afford the disk/RAM footprint of `keepalived` or `frr-vrrpd`.
 
-**Status:** implemented and field-tested — C23 daemon, host unit/integration
-tests, OpenWrt package files, SDK cross-build for `ath79/mips_24kc`, and
-RouterOS 7.25.2 VRRPv3 failover/handback testing are done. Shared virtual-MAC
-support is the next planned milestone (see [SPEC.md](SPEC.md) §3.1).
+**Status:** implemented and field-tested — C23 daemon, host
+unit/integration tests, OpenWrt package files, SDK cross-build for
+`ath79/mips_24kc`, RouterOS 7.25.2 VRRPv3 failover/handback testing, and shared
+virtual-MAC support (`vmac`, see [SPEC.md](SPEC.md) §3.1) validated on OpenWrt
+25.12.6 (kernel 6.12.112) and OpenWrt 25.12.7 (kernel 6.12.122), including an
+attended `owut` sysupgrade and failover retest.
 
 ## Why
 
@@ -44,9 +46,10 @@ back cleanly.
   server only while the backup is MASTER.
 - OpenWrt package (`tinyvrrp`) with UCI configuration and procd service,
   intended to be small enough for routers with very little overlay space.
-- Baseline operation uses the interface MAC plus gratuitous ARP; shared
-  virtual-MAC support (`00:00:5e:00:01:<VRID>`) is the next planned
-  enhancement.
+- Shared VRRP virtual-MAC operation by default (`vmac 1`, macvlan with
+  `00:00:5e:00:01:<VRID>` for the VIP, ARP, GARP and VRRP advertisements);
+  `vmac 0` keeps the legacy physical-MAC fallback for environments without
+  macvlan support.
 
 ## Reference topology
 
@@ -73,6 +76,7 @@ vrid 254
 priority 100
 advert_int 1
 preempt 1
+vmac 1
 vip 192.0.2.254/24
 notify /usr/share/tinyvrrp/notify.sh
 ```
@@ -86,6 +90,7 @@ config instance 'lan'
 	option priority '100'
 	option advert_int '1'
 	option preempt '1'
+	option vmac '1'
 	option vip '192.0.2.254/24'
 	option notify '/usr/share/tinyvrrp/notify.sh'
 ```
@@ -95,8 +100,12 @@ translates UCI into a runtime configuration and runs the daemon in foreground
 mode under procd.
 
 `advert_int` is in whole seconds and must be 1..40 (the VRRPv3 header encodes
-it in centiseconds in a 12-bit field). `tinyvrrpd` accepts `-f` to stay in the
-foreground and log to stderr, and `-c PATH` to select an alternate config.
+it in centiseconds in a 12-bit field). `vmac` defaults to `1` and requires
+kernel macvlan support (`kmod-macvlan` on OpenWrt); failure to create the
+virtual-MAC interface is a startup error, with no silent fallback. Set
+`vmac 0` to use the legacy physical-MAC mode. `tinyvrrpd` accepts `-f` to stay
+in the foreground and log to stderr, and `-c PATH` to select an alternate
+config.
 State-change hooks and `ip` invocations are bounded by a 2 s timeout; a hook
 that does not finish is killed and logged without changing VRRP state.
 
@@ -110,11 +119,12 @@ make install
 
 `make check` runs the unit tests and a two-namespace `veth` integration test
 that exercises election, abrupt failover, restart cleanup, preemptive handback,
-graceful priority-0 shutdown, GARP/VIP handling, notification ordering, and
-VRRP packet capture validation. It needs `unshare` user namespaces, `ip`,
-`tcpdump`, and `ping`. The OpenWrt package recipe, procd init script, and UCI
+graceful priority-0 shutdown, GARP/VIP handling, notification ordering,
+shared-vMAC ARP/GARP/advertisement and client handback behavior, legacy
+`vmac=0` fallback, and VRRP packet capture validation. It needs `unshare`
+user namespaces, `ip`, `tcpdump`, and `ping`. The OpenWrt package recipe, procd init script, and UCI
 config live in `net/tinyvrrp/` and can be copied into an OpenWrt packages feed.
-`scripts/make-release-tarball.sh 0.1.0` builds the deterministic release
+`scripts/make-release-tarball.sh 0.2.0` builds the deterministic release
 tarball whose digest is pinned by the package recipe.
 
 ## Deployment notes and reproduction workbook
@@ -123,11 +133,12 @@ tarball whose digest is pinned by the package recipe.
 
 The reference test used a two-router LAN with a RouterOS primary
 (`RouterOS 7.25.2`, VRRPv3 IPv4, priority 200) and an OpenWrt backup
-(`OpenWrt 25.12.6`, `ath79/mips_24kc`, priority 100), a 1 s advertisement
-interval, and one shared VIP used as gateway and DNS for LAN clients. The
-backup was a small 16 MB-flash router with less than 2 MiB free overlay; the
-OpenWrt SDK-built `tinyvrrp` package was about 11 KiB compressed and 35 KiB
-installed.
+(`OpenWrt 25.12.6` upgraded via `owut` to `25.12.7`, `ath79/mips_24kc`,
+priority 100), a 1 s advertisement interval, and one shared VIP used as
+gateway and DNS for LAN clients. The backup was a small 16 MB-flash router
+with less than 2 MiB free overlay before the upgrade; the OpenWrt SDK-built
+`tinyvrrp` 0.2.0 package was about 14 KiB compressed and `kmod-macvlan` about
+11 KiB.
 
 Observed behaviour in that setup:
 
@@ -154,11 +165,46 @@ Observed behaviour in that setup:
   production/backup DHCP server. When booting an initramfs on a production LAN,
   use a dedicated test configuration with `dhcp.lan.ignore=1` (or isolate the
   port).
-- **ARP caveat:** the current baseline uses the physical interface MAC on the
-  backup while RouterOS uses the VRRP virtual MAC. After handback, clients can
-  keep the backup MAC in their ARP cache until neighbor revalidation; the
-  backup may hairpin/redirect such traffic to the primary. Shared virtual-MAC
-  support is specified as the next milestone to remove this window.
+- **Shared vMAC results:** default `vmac 1` creates a macvlan interface named
+  `tv<parent-ifindex-hex><vrid-hex>` (e.g. `tv00000007fe` on 25.12.6, changing
+  to `tv00000006fe` after the upgrade changed `br-lan`'s ifindex). The VIP is
+  assigned only on that interface; host ARP stayed at the shared vMAC before,
+  during and after failover/handback with no neighbor refresh, and `tcpdump`
+  on the backup showed no hairpinned traffic after handback. Stopping the
+  daemon removes the macvlan cleanly; restart recreates it without a stale
+  VIP. With `vmac 0`, the backup uses its physical interface MAC and clients
+  may retain that MAC after handback until neighbor revalidation.
+- **OpenWrt firewall requirement:** with `vmac 1`, add the virtual-MAC
+  interface pattern to the LAN firewall zone, e.g.
+  `uci add_list firewall.@zone[0].device='tv+'` and reload `firewall`. Without
+  this, packets to the VIP on the macvlan interface are rejected by fw4
+  (observed as ICMP port-unreachable and DNS connection refused). The daemon
+  intentionally does not modify firewall rules; the `tv+` wildcard keeps
+  working when the interface name changes after a sysupgrade.
+- **Attended sysupgrade and persistence:** all UCI configs under `/etc/config/`
+  (tinyvrrp, dhcp, firewall, wireless, etc.) survive sysupgrade
+  automatically. Custom files outside `/etc/config/` do not: add
+  `/etc/tinyvrrp-notify.sh` and `/etc/sysupgrade.conf` itself to
+  `/etc/sysupgrade.conf`, then verify with `sysupgrade -l` or a dry-run
+  `sysupgrade -b`.
+- **Packages across sysupgrade:** installed overlay packages are not preserved
+  by a stock sysupgrade. `kmod-macvlan` must be included in the target image
+  (e.g. via attended sysupgrade / `owut` from the official feeds) or
+  reinstalled to match the new kernel; never carry the old kernel module
+  across a kernel change. For a local `tinyvrrp` package not yet in a feed,
+  exclude it from the ASU build with `owut upgrade -r tinyvrrp` (or
+  `owut check -r tinyvrrp` first), then reinstall the built `.apk` after
+  reboot. In the tested 25.12.6 → 25.12.7 upgrade, ASU included
+  `kmod-macvlan-6.12.122-r1` for kernel 6.12.122, restored all configs and the
+  hook, and reinstalling `tinyvrrp-0.2.0-r1.apk` recreated the vMAC interface
+  and pass the failover test again. A local `.apk` install adds a
+  checksum-pinned world entry (e.g. `tinyvrrp><Q1...`); keeping the package in
+  a feed/custom image avoids the `-r`/reinstall cycle.
+- **Attended download caveat:** on a slow/constrained WAN link `owut download`
+  can fail a checksum after a partial transfer. If the ASU build itself
+  succeeded, fetch the exact ASU store image elsewhere, verify its SHA-256,
+  copy it to the router, and use `owut verify` + `owut install` (or
+  `sysupgrade`) instead of rebuilding.
 
 ### Workbook (replace documentation addresses and placeholder secrets)
 
@@ -195,6 +241,7 @@ Never commit real keys, exports, or device-unique data.
        option priority '100'
        option advert_int '1'
        option preempt '1'
+       option vmac '1'
        option vip '192.0.2.254/24'
        option notify '/etc/tinyvrrp-notify.sh'
    ```
@@ -260,9 +307,20 @@ Never commit real keys, exports, or device-unique data.
    esac
    ```
 
+   Include the vMAC interface in the LAN firewall zone (the daemon never edits
+   firewall rules):
+
+   ```sh
+   uci add_list firewall.@zone[0].device='tv+'
+   uci commit firewall
+   /etc/init.d/firewall reload
+   # verify: nft list ruleset | grep 'tv\*'
+   ```
+
    Run `/etc/init.d/tinyvrrpd enable && /etc/init.d/tinyvrrpd start`.
    Verify the backup stays in `BACKUP`, owns no VIP, has no AP interfaces, and
-   has no UDP 67 listener while the primary is healthy.
+   has no UDP 67 listener while the primary is healthy; `ip link` should show
+   a `tv...` macvlan with MAC `00:00:5e:00:01:<VRID>` and no VIP assigned.
 
 3. **Checks before failover.** On the backup, `tcpdump -ni br-lan -e proto 112`
    should show VRRPv3 advertisements (VRID, priority 200, interval 100 cs, TTL
@@ -273,8 +331,11 @@ Never commit real keys, exports, or device-unique data.
    gateway/ARP, DNS/HTTP, DHCP discover, and Wi-Fi BSSIDs. On return verify
    the primary becomes MASTER, the backup returns to BACKUP, removes the VIP,
    stops DHCP, and turns Wi-Fi off; check RouterOS hook logs and DHCP state.
-   Refresh a test client's neighbor entry if its cache still points at the old
-   physical MAC.
+   With `vmac 1`, the client's `VIP -> 00:00:5e:00:01:<VRID>` ARP entry should
+   remain unchanged throughout, and a capture on the backup while pinging the
+   VIP after handback should show no traffic (no hairpin). With `vmac 0`,
+   refresh a test client's neighbor entry if its cache still points at the
+   old physical MAC.
 
 5. **Abrupt/RAM-boot test.** On an isolated or carefully prepared BOOTP/TFTP
    network (firewall ports UDP 67/69 open), serve the initramfs, set
@@ -284,6 +345,41 @@ Never commit real keys, exports, or device-unique data.
    server before rebooting the initramfs; restore RouterOS and confirm
    `boot-device=nand-if-fail-then-ethernet` plus a clean preemptive switch
    back.
+
+6. **Attended sysupgrade / persistence check.** Persist the custom hook in the
+   upgrade backup and verify it:
+
+   ```text
+   # /etc/sysupgrade.conf
+   /etc/tinyvrrp-notify.sh
+   /etc/sysupgrade.conf
+   ```
+
+   ```sh
+   sysupgrade -l | grep -E 'tinyvrrp|sysupgrade.conf|config/'
+   ```
+
+   Ensure `kmod-macvlan` is in the package/image set for the target kernel
+   (`owut`/ASU or custom image); do not carry the old module across a kernel
+   upgrade. If `tinyvrrp` is installed from a local `.apk` rather than a feed,
+   check and upgrade with it excluded, then reinstall the matching built
+   package:
+
+   ```sh
+   owut check -r tinyvrrp
+   owut upgrade -r tinyvrrp
+   # after reboot:
+   scp tinyvrrp-0.2.0-r1.apk root@<backup>:/tmp/
+   ssh root@<backup> 'apk add --allow-untrusted /tmp/tinyvrrp-0.2.0-r1.apk'
+   ```
+
+   After reboot verify: release/kernel changed; `kmod-macvlan` version matches
+   `uname -r` and `lsmod | grep macvlan`; `/etc/config/tinyvrrp`, DHCP,
+   wireless and firewall (`device='tv+'`) plus `/etc/tinyvrrp-notify.sh`
+   restored; `tinyvrrpd` runs in BACKUP; the new `tv...` interface exists
+   without a VIP; rerun the graceful failover/handback check. If `owut
+   download` fails a checksum on a slow link, verify/install the exact ASU
+   store image with `owut verify` + `owut install`.
 
 ## Operational notes
 
