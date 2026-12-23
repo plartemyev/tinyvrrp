@@ -6,10 +6,10 @@ A tiny VRRPv3 (IPv4) speaker for resource-constrained OpenWrt routers.
 router (for example MikroTik RouterOS) and a small OpenWrt backup router that
 cannot afford the disk/RAM footprint of `keepalived` or `frr-vrrpd`.
 
-**Status:** implemented — C23 daemon, host unit/integration tests, and OpenWrt
-package files are present. Cross-building with the OpenWrt SDK and
-interoperability testing with RouterOS 7.x remain to be validated (see
-[SPEC.md](SPEC.md) §9).
+**Status:** implemented and field-tested — C23 daemon, host unit/integration
+tests, OpenWrt package files, SDK cross-build for `ath79/mips_24kc`, and
+RouterOS 7.25.2 VRRPv3 failover/handback testing are done. Shared virtual-MAC
+support is the next planned milestone (see [SPEC.md](SPEC.md) §3.1).
 
 ## Why
 
@@ -44,8 +44,9 @@ back cleanly.
   server only while the backup is MASTER.
 - OpenWrt package (`tinyvrrp`) with UCI configuration and procd service,
   intended to be small enough for routers with very little overlay space.
-- Optional virtual-MAC/macvlan support left as a later enhancement; baseline
-  operation uses the interface MAC plus gratuitous ARP.
+- Baseline operation uses the interface MAC plus gratuitous ARP; shared
+  virtual-MAC support (`00:00:5e:00:01:<VRID>`) is the next planned
+  enhancement.
 
 ## Reference topology
 
@@ -115,6 +116,174 @@ VRRP packet capture validation. It needs `unshare` user namespaces, `ip`,
 config live in `net/tinyvrrp/` and can be copied into an OpenWrt packages feed.
 `scripts/make-release-tarball.sh 0.1.0` builds the deterministic release
 tarball whose digest is pinned by the package recipe.
+
+## Deployment notes and reproduction workbook
+
+### Reference deployment notes
+
+The reference test used a two-router LAN with a RouterOS primary
+(`RouterOS 7.25.2`, VRRPv3 IPv4, priority 200) and an OpenWrt backup
+(`OpenWrt 25.12.6`, `ath79/mips_24kc`, priority 100), a 1 s advertisement
+interval, and one shared VIP used as gateway and DNS for LAN clients. The
+backup was a small 16 MB-flash router with less than 2 MiB free overlay; the
+OpenWrt SDK-built `tinyvrrp` package was about 11 KiB compressed and 35 KiB
+installed.
+
+Observed behaviour in that setup:
+
+- Graceful shutdown or disabling VRRP on the primary sent priority-0 and the
+  backup took over immediately; abrupt reboot/RAM-boot took over in roughly
+  3–4 s (master-down timer).
+- The backup served DHCP, DNS on the VIP, internet forwarding over its own
+  backup uplink, and its 2.4 GHz Wi-Fi networks while MASTER.
+- While the primary was running an OpenWrt initramfs without VRRP for over
+  five minutes, the backup remained MASTER without flapping.
+- RouterOS preempted on return (several seconds; around 8–9 s observed with
+  the RouterOS VRRP instance re-enabled), and the backup released the VIP and
+  disabled its DHCP/Wi-Fi on the BACKUP transition.
+- RouterOS `on-master` / `on-backup` / `on-fail` hooks can enable/disable the
+  primary DHCP server cleanly.
+- `dnsmasq` on the backup should set `dhcp.lan.force=1`: during graceful
+  handoff the primary DHCP server may still be alive and dnsmasq otherwise
+  refuses to start (“found already running DHCP-server”).
+- Keep the backup DHCP pool disjoint from the primary pool, and use gateway and
+  DNS options equal to the VIP.
+- **RAM-boot caution:** a stock OpenWrt initramfs has `br-lan 192.168.1.1/24`
+  and its LAN DHCP server enabled. If the NetMetal's ports share L2 with the
+  production LAN, it can offer `192.168.1.x` leases there alongside the
+  production/backup DHCP server. When booting an initramfs on a production LAN,
+  use a dedicated test configuration with `dhcp.lan.ignore=1` (or isolate the
+  port).
+- **ARP caveat:** the current baseline uses the physical interface MAC on the
+  backup while RouterOS uses the VRRP virtual MAC. After handback, clients can
+  keep the backup MAC in their ARP cache until neighbor revalidation; the
+  backup may hairpin/redirect such traffic to the primary. Shared virtual-MAC
+  support is specified as the next milestone to remove this window.
+
+### Workbook (replace documentation addresses and placeholder secrets)
+
+Use documentation addresses such as `192.0.2.0/24` and your own SSIDs/PSKs.
+Never commit real keys, exports, or device-unique data.
+
+1. **Primary router (RouterOS example).** Give the bridge a real management
+   address distinct from the VIP; move the VIP off the bridge and onto VRRP:
+
+   ```routeros
+   /ip address add address=192.0.2.251/24 interface=bridge
+   /interface vrrp add name=vrrp-lan interface=bridge vrid=254 version=3 \
+       v3-protocol=ipv4 priority=200 interval=1s preemption-mode=yes \
+       authentication=none
+   /ip address remove [find address="192.0.2.254/24" interface=bridge]
+   /ip address add address=192.0.2.254/32 interface=vrrp-lan
+   /interface vrrp set [find name="vrrp-lan"] \
+       on-master="/ip dhcp-server enable [find name=dhcp1]" \
+       on-backup="/ip dhcp-server disable [find name=dhcp1]" \
+       on-fail="/ip dhcp-server disable [find name=dhcp1]"
+   ```
+
+   Set the primary DHCP network gateway/DNS to the VIP, allow IPv4 protocol
+   112 from the LAN if the input firewall is restrictive, and verify
+   `/interface vrrp print detail` shows `MASTER`.
+
+2. **Backup router (OpenWrt).** Install the `tinyvrrp` package and configure:
+
+   ```text
+   # /etc/config/tinyvrrp
+   config instance 'lan'
+       option interface 'br-lan'
+       option vrid '254'
+       option priority '100'
+       option advert_int '1'
+       option preempt '1'
+       option vip '192.0.2.254/24'
+       option notify '/etc/tinyvrrp-notify.sh'
+   ```
+
+   DHCP (`/etc/config/dhcp`): static reservations as needed, a dynamic pool
+   disjoint from the primary pool, and:
+
+   ```text
+   config dhcp 'lan'
+       option interface 'lan'
+       option start '221'
+       option limit '19'
+       option leasetime '1h'
+       option ignore '1'
+       option force '1'
+       list dhcp_option '3,192.0.2.254'
+       list dhcp_option '6,192.0.2.254'
+   ```
+
+   Set `ignore=1` for standby; the hook toggles it. `force=1` is required for
+   both routers' DHCP servers to coexist briefly during graceful transitions.
+
+   Wi-Fi: keep both radios disabled by default; configure the AP BSSIDs to
+   match the primary SSIDs (including PSK and, if used, matching FT settings)
+   on the needed band. Example skeleton for a 2.4 GHz radio `radio1`:
+
+   ```text
+   config wifi-iface 'wifi_main'
+       option device 'radio1'
+       option network 'lan'
+       option mode 'ap'
+       option ssid 'example-main'
+       option encryption 'sae-mixed'
+       option key '<PSK>'
+   ```
+
+   Add a second `wifi-iface` for the second SSID if required. Do not enable
+   radio1 persistently; let the notification hook manage it.
+
+   State hook (`/etc/tinyvrrp-notify.sh`, executable):
+
+   ```sh
+   #!/bin/sh
+   state="$1"
+   reload_bg() {
+       ( /etc/init.d/dnsmasq reload
+         logger -t tinyvrrp-notify "dnsmasq reload rc=$?" ) </dev/null >/dev/null 2>&1 &
+   }
+   case "$state" in
+   MASTER)
+       uci -q set dhcp.lan.ignore='0' || exit 1; uci commit dhcp || exit 1
+       uci -q set wireless.radio1.disabled='0' || exit 1; uci commit wireless || exit 1
+       wifi up radio1 || exit 1
+       reload_bg
+       ;;
+   BACKUP)
+       uci -q set dhcp.lan.ignore='1' || exit 1; uci commit dhcp || exit 1
+       uci -q set wireless.radio1.disabled='1' || exit 1; uci commit wireless || exit 1
+       wifi down radio1 || exit 1
+       reload_bg
+       ;;
+   *) exit 1 ;;
+   esac
+   ```
+
+   Run `/etc/init.d/tinyvrrpd enable && /etc/init.d/tinyvrrpd start`.
+   Verify the backup stays in `BACKUP`, owns no VIP, has no AP interfaces, and
+   has no UDP 67 listener while the primary is healthy.
+
+3. **Checks before failover.** On the backup, `tcpdump -ni br-lan -e proto 112`
+   should show VRRPv3 advertisements (VRID, priority 200, interval 100 cs, TTL
+   255); `logread` should show `INIT -> BACKUP` without discard warnings.
+
+4. **Graceful failover/handback.** Disable/re-enable the primary VRRP
+   interface (or stop/start adverts). On takeover verify GARP/VIP, client
+   gateway/ARP, DNS/HTTP, DHCP discover, and Wi-Fi BSSIDs. On return verify
+   the primary becomes MASTER, the backup returns to BACKUP, removes the VIP,
+   stops DHCP, and turns Wi-Fi off; check RouterOS hook logs and DHCP state.
+   Refresh a test client's neighbor entry if its cache still points at the old
+   physical MAC.
+
+5. **Abrupt/RAM-boot test.** On an isolated or carefully prepared BOOTP/TFTP
+   network (firewall ports UDP 67/69 open), serve the initramfs, set
+   `boot-device=try-ethernet-once-then-nand` and `boot-protocol=bootp` on the
+   primary, then reboot. Watch the backup take over after master-down and
+   monitor ping/DNS/HTTP/DHCP/logs for at least five minutes. Stop the TFTP
+   server before rebooting the initramfs; restore RouterOS and confirm
+   `boot-device=nand-if-fail-then-ethernet` plus a clean preemptive switch
+   back.
 
 ## Operational notes
 

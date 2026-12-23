@@ -1,6 +1,8 @@
 # tinyvrrp specification
 
-Status: draft 1 — 2026-12-22. Implemented; see README.md for build/test status.
+Status: draft 2 — 2026-12-23. Baseline implemented and field-tested; shared
+virtual-MAC support is the next required implementation milestone (see §3.1).
+See README.md for build/test status.
 
 The key words MUST, MUST NOT, SHOULD, SHOULD NOT and MAY are to be interpreted
 as described in RFC 2119.
@@ -30,7 +32,11 @@ the shared IP itself or relying on ICMP/ARP reachability heuristics.
 - One virtual router instance per process and one virtual IPv4 address.
 - Multicast advertisements to `224.0.0.18`, IP protocol 112, TTL 255.
 - Advertisement source address MUST be the primary IPv4 address of the
-  configured interface.
+  configured interface. With shared virtual-MAC support (§3.1), the Ethernet
+  source MAC of advertisements, ARP replies and gratuitous ARP MUST be the
+  VRRP virtual MAC.
+- The VIP's L2 identity MUST be the shared VRRP IPv4 virtual MAC
+  `00:00:5e:00:01:<VRID>` when vMAC support is enabled (§3.1).
 - VRID range 1..255; priority range 1..254. Priority 255 (address owner) is
   out of scope and MUST be rejected by configuration validation.
 - No authentication (authentication is deprecated in VRRPv3); packets with
@@ -75,12 +81,56 @@ States: `INIT`, `BACKUP`, `MASTER`.
   instance MUST NOT claim MASTER as if it succeeded.
 - Gratuitous ARP MUST be implemented in-process (raw `AF_PACKET` socket) so no
   external `arping` tool is required.
-- Baseline operation uses the interface's MAC address for the VIP and sends
-  GARP on every MASTER transition, like `keepalived` without VMAC. Supporting
-  the VRRP virtual MAC (`00:00:5e:00:01:<VRID>`) via macvlan is optional and
-  MUST NOT require `kmod-macvlan` for baseline operation.
+- Legacy baseline operation (`vmac 0`) uses the interface's physical MAC
+  address for the VIP and sends GARP on every MASTER transition, like
+  `keepalived` without VMAC. Shared VRRP virtual-MAC operation (`vmac 1`,
+  default) is a required implementation addition specified in §3.1.
 - The daemon MUST NOT modify routing tables, DHCP, DNS or firewall rules.
   State-dependent actions are delegated to the configured notification script.
+
+### 3.1 Shared virtual-MAC support (vMAC)
+
+The physical-MAC baseline leaves a real convergence gap when interoperating
+with RouterOS: RouterOS uses the standard VRRP virtual MAC for the VIP, while
+a physical-MAC backup uses its own interface MAC. After handback, clients may
+retain the backup MAC in their ARP cache until neighbor revalidation; traffic
+can then be hairpinned or ICMP-redirected through the backup instead of going
+directly to the primary.
+
+The next implementation revision MUST implement shared VRRP virtual-MAC
+support so all peers have the same L2 identity for the VIP:
+
+- Use the standard RFC 5798 IPv4 virtual MAC `00:00:5e:00:01:<VRID>` for the
+  VIP, gratuitous ARP, ARP replies and VRRP advertisement Ethernet source MAC.
+  This MUST interoperate with RouterOS VRRP and `keepalived` VMAC.
+- Configuration: add boolean `vmac` (`1` default, `0` legacy physical-MAC
+  fallback). With `vmac=1`, failure to create/attach the virtual-MAC interface
+  MUST be a startup error; the daemon MUST NOT silently fall back to the
+  physical MAC. With `vmac=0`, the legacy behavior remains available for
+  environments without the required kernel support.
+- Create/own a dedicated virtual interface for the VIP-derived MAC (for
+  example a `macvlan` in bridge mode on the configured parent interface, or an
+  equivalent bridge/veth arrangement) and assign the VIP to that virtual
+  interface. The VIP MUST NOT be added to the physical parent interface in a
+  way that lets the physical MAC answer ARP for it.
+- The virtual interface MUST be L2-reachable through the configured LAN
+  bridge/switch path so that clients, DHCP, DNS (including dnsmasq on the
+  VIP), routing and notification hooks continue working. Verify this on
+  OpenWrt `br-lan` as well as in host netns tests. On shutdown/crash restart,
+  stale VIP/interface state MUST be cleaned up without breaking the parent
+  interface.
+- ARP replies for the VIP MUST use the vMAC, and GARP on MASTER transitions
+  MUST be sent from the vMAC. Non-master nodes MUST NOT answer ARP for the VIP.
+  Because peers share the same vMAC, client ARP caches remain valid across
+  failover and preemptive handback without requiring neighbor refresh.
+- On the OpenWrt backup, `vmac=1` requires `kmod-macvlan` (or an equivalent
+  kernel facility); the package recipe MUST add that dependency when vMAC
+  becomes the default. The UCI option `vmac` must be passed through the init
+  script.
+- Acceptance MUST include a handback test where a client keeps the same
+  `VIP -> vMAC` neighbor entry throughout MASTER -> BACKUP -> MASTER, with no
+  hairpin through the former master and no packet path through the backup once
+  the primary is MASTER again.
 
 ### Notification hook
 
@@ -107,6 +157,7 @@ keys:
 | `advert_int` | no | 1 | Advertisement interval in seconds, 1..40 |
 | `preempt` | no | 1 | Enable preemption (`0`/`1`) |
 | `vip` | yes | — | Single virtual IPv4 address with prefix, e.g. `192.0.2.254/24` |
+| `vmac` | no | 1 | Shared VRRP virtual MAC (`1`; `0` legacy physical-MAC fallback), see §3.1 |
 | `notify` | no | — | Absolute path to state-change hook |
 
 Command line:
@@ -153,8 +204,10 @@ Package name: `tinyvrrp`. Layout in the OpenWrt packages feed (provided under
   `/etc/config/tinyvrrp` into a runtime config and starts `tinyvrrpd -f -c`.
 - `/etc/config/tinyvrrp` — `config instance '<name>'` with the same options as
   the daemon config (`interface`, `vrid`, `priority`, `advert_int`, `preempt`,
-  `vip`, `notify`); marked as a conffile.
-- No package dependencies beyond base OpenWrt (`ip` from base busybox).
+  `vip`, `vmac`, `notify`); marked as a conffile.
+- No package dependencies beyond base OpenWrt (`ip` from base busybox) for
+  `vmac=0`; with shared vMAC (`vmac=1`, §3.1) the package depends on
+  `kmod-macvlan` (or equivalent kernel facility).
 - Sample notify script for DHCP is provided as documentation/example where
   appropriate; it is operator policy, not part of the daemon.
 
@@ -174,6 +227,13 @@ Package name: `tinyvrrp`. Layout in the OpenWrt packages feed (provided under
   only in MASTER state.
 - A recovery/netboot image without VRRP produces no advertisements and owns no
   VIP; the backup stays MASTER. This is intended behaviour.
+- When an OpenWrt/RAM test image shares L2 with the production LAN, use a
+  dedicated test configuration with the image's LAN DHCP server disabled
+  (`dhcp.lan.ignore=1` or equivalent); otherwise its default `192.168.1.0/24`
+  DHCP server can offer bogus leases to production clients.
+- With shared vMAC enabled, the VIP MUST live on the virtual-MAC interface and
+  the physical parent interface MUST NOT answer ARP for the VIP using its
+  physical MAC.
 - Limit of protocol: VRRP cannot detect a non-VRRP host that statically owns
   the VIP; that is an operational misconfiguration.
 
@@ -196,7 +256,12 @@ Host tests:
 - State/timer unit tests: master-down calculation, preemption, priority 0,
   graceful shutdown, malformed packet rejection.
 - Two-instance integration test in a `veth`/netns pair: election, failover,
-  handback, VIP add/remove, GARP emission, notify invocation, restart cleanup.
+  handback, VIP add/remove, GARP emission, notify invocation, restart cleanup,
+  and shared-vMAC mode: VIP/ARP/GARP/advert source MAC equal
+  `00:00:5e:00:01:<VRID>`, no reply from physical MAC, stale-state cleanup.
+- Shared-vMAC handback test: a client's `VIP -> vMAC` neighbor entry remains
+  valid through MASTER -> BACKUP -> MASTER with no backup hairpin/redirect;
+  verify `vmac=0` legacy fallback still works.
 
 OpenWrt and interoperability:
 
@@ -223,8 +288,11 @@ OpenWrt and interoperability:
 
 ## 10. Open issues / future work
 
-- Validate whether physical-MAC + GARP handover is reliable for all client OSes
-  in the target network; add optional macvlan virtual MAC support if needed.
-- Measure and document handback timing and DHCP overlap with RouterOS
-  `on-master`/`on-backup` hooks.
+- Implement shared virtual-MAC support (§3.1) and validate it with RouterOS
+  and OpenWrt `br-lan`/`kmod-macvlan`; determine whether a macvlan or a
+  veth/bridge arrangement is the most reliable on ath79 OpenWrt.
+- Measure and document handback timing and DHCP/DNS behavior with the RouterOS
+  `on-master`/`on-backup`/`on-fail` hooks; the tested hooks manage `dhcp1`, and
+  `dhcp.lan.force=1` is needed on the OpenWrt dnsmasq side for graceful
+  transitions.
 - Evaluate optional link-state supervision and multiple instances if demanded.
