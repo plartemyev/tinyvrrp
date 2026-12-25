@@ -326,7 +326,74 @@ Never commit real keys, exports, or device-unique data.
    should show VRRPv3 advertisements (VRID, priority 200, interval 100 cs, TTL
    255); `logread` should show `INIT -> BACKUP` without discard warnings.
 
-4. **Graceful failover/handback.** Disable/re-enable the primary VRRP
+4. **Uplink reachability watchdog (RouterOS primary).** Keep VRRP running and
+   let the primary demote itself when none of three reachability targets
+   answer. RouterOS accepts VRRP priorities `1..254` (not `0`), so the script
+   lowers the primary from `200` to `50`, below the backup's `100`; the backup
+   then preempts. Create `/system script` `vrrp-reachability` with policy
+   `read,write,test` and this source (replace the documentation targets with
+   three stable external IPs):
+
+   ```routeros
+   :global vrrpReachOkCount
+   :if ([:typeof $vrrpReachOkCount] != "num") do={ :set vrrpReachOkCount 0 }
+   :local targets {"198.51.100.1";"198.51.100.2";"198.51.100.3"}
+   :local reachable 0
+   :foreach target in=$targets do={
+       :if ([/ping $target count=1 interval=100ms] > 0) do={
+           :set reachable ($reachable + 1)
+       }
+   }
+   :local id [/interface vrrp find name="vrrp-lan"]
+   :if ([:len $id] != 1) do={
+       :log error "vrrp-reachability: interface vrrp-lan not found"
+   } else={
+       :local priority [/interface vrrp get $id priority]
+       :if ($reachable > 0) do={
+           :if ($priority = 50) do={
+               :set vrrpReachOkCount ($vrrpReachOkCount + 1)
+               :if ($vrrpReachOkCount >= 12) do={
+                   /interface vrrp set $id priority=200
+                   :log info "vrrp-reachability: 12 consecutive successful probes, vrrp-lan priority 50 -> 200"
+                   :set vrrpReachOkCount 0
+               }
+           } else={
+               :set vrrpReachOkCount 0
+           }
+       } else={
+           :set vrrpReachOkCount 0
+           :if ($priority != 50) do={
+               /interface vrrp set $id priority=50
+               :log warning ("vrrp-reachability: all targets unreachable, vrrp-lan priority " . $priority . " -> 50")
+           }
+       }
+   }
+   ```
+
+   Schedule it every 5 seconds:
+
+   ```routeros
+   /system scheduler add name=vrrp-reachability interval=5s \
+       on-event=vrrp-reachability policy=read,write,test start-time=startup
+   ```
+
+   Each round pings all three targets once. If all fail, the first failed
+   round immediately demotes the primary (`priority=50`). While demoted, every
+   round with at least one reply increments the consecutive-success counter,
+   while any failed round resets it to zero; only the 12th consecutive
+   successful round (about 60 s) restores priority `200`. The counter is a
+   RouterOS global in RAM, so it restarts at zero after reboot; a healthy
+   primary keeps it at zero. Run the watchdog only on the primary and keep the
+   backup's fixed priority `100` with preemption enabled. VRRP advertisements
+   must still reach both routers in both directions on the LAN, otherwise
+   priority changes do not prevent classic VRRP split-brain. Verify
+   `/system scheduler print detail` shows `run-count` increasing and
+   `/log print where message~"vrrp-reachability"` records only priority
+   transitions; test by disabling the uplink or temporarily pointing the
+   target list at unroutable addresses, then confirm handback after 12
+   successful rounds.
+
+5. **Graceful failover/handback.** Disable/re-enable the primary VRRP
    interface (or stop/start adverts). On takeover verify GARP/VIP, client
    gateway/ARP, DNS/HTTP, DHCP discover, and Wi-Fi BSSIDs. On return verify
    the primary becomes MASTER, the backup returns to BACKUP, removes the VIP,
@@ -337,7 +404,7 @@ Never commit real keys, exports, or device-unique data.
    refresh a test client's neighbor entry if its cache still points at the
    old physical MAC.
 
-5. **Abrupt/RAM-boot test.** On an isolated or carefully prepared BOOTP/TFTP
+6. **Abrupt/RAM-boot test.** On an isolated or carefully prepared BOOTP/TFTP
    network (firewall ports UDP 67/69 open), serve the initramfs, set
    `boot-device=try-ethernet-once-then-nand` and `boot-protocol=bootp` on the
    primary, then reboot. Watch the backup take over after master-down and
@@ -346,7 +413,7 @@ Never commit real keys, exports, or device-unique data.
    `boot-device=nand-if-fail-then-ethernet` plus a clean preemptive switch
    back.
 
-6. **Attended sysupgrade / persistence check.** Persist the custom hook in the
+7. **Attended sysupgrade / persistence check.** Persist the custom hook in the
    upgrade backup and verify it:
 
    ```text
