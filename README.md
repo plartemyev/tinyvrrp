@@ -331,8 +331,11 @@ Never commit real keys, exports, or device-unique data.
    answer. RouterOS accepts VRRP priorities `1..254` (not `0`), so the script
    lowers the primary from `200` to `50`, below the backup's `100`; the backup
    then preempts. Create `/system script` `vrrp-reachability` with policy
-   `read,write,test` and this source (replace the documentation targets with
-   three stable external IPs):
+   `read,write,policy,test` and this source (replace the documentation targets
+   with three stable external IPs). The `policy` permission is required for a
+   scheduler-launched script to read and update `:global` variables; without it
+   the global counter reads as `nothing` on every scheduled run and promotion
+   never happens (manual `/system script run` still appears to work):
 
    ```routeros
    :global vrrpReachOkCount
@@ -340,7 +343,7 @@ Never commit real keys, exports, or device-unique data.
    :local targets {"198.51.100.1";"198.51.100.2";"198.51.100.3"}
    :local reachable 0
    :foreach target in=$targets do={
-       :if ([/ping $target count=1 interval=100ms] > 0) do={
+       :if ([/ping $target count=1 interval=1s] > 0) do={
            :set reachable ($reachable + 1)
        }
    }
@@ -374,12 +377,15 @@ Never commit real keys, exports, or device-unique data.
 
    ```routeros
    /system scheduler add name=vrrp-reachability interval=5s \
-       on-event=vrrp-reachability policy=read,write,test start-time=startup
+       on-event=vrrp-reachability policy=read,write,policy,test start-time=startup
    ```
 
-   Each round pings all three targets once. If all fail, the first failed
-   round immediately demotes the primary (`priority=50`). While demoted, every
-   round with at least one reply increments the consecutive-success counter,
+   Each round pings all three targets once. Keep the `1s` ping interval on
+   high-latency links: in RouterOS `interval` is also the reply timeout, so a
+   `100ms` interval drops replies on an ~80ms RTT LTE path and causes false
+   demotions. If all fail, the first failed round immediately demotes the
+   primary (`priority=50`). While demoted, every round with at least one reply
+   increments the consecutive-success counter,
    while any failed round resets it to zero; only the 12th consecutive
    successful round (about 60 s) restores priority `200`. The counter is a
    RouterOS global in RAM, so it restarts at zero after reboot; a healthy
@@ -387,11 +393,12 @@ Never commit real keys, exports, or device-unique data.
    backup's fixed priority `100` with preemption enabled. VRRP advertisements
    must still reach both routers in both directions on the LAN, otherwise
    priority changes do not prevent classic VRRP split-brain. Verify
-   `/system scheduler print detail` shows `run-count` increasing and
-   `/log print where message~"vrrp-reachability"` records only priority
-   transitions; test by disabling the uplink or temporarily pointing the
-   target list at unroutable addresses, then confirm handback after 12
-   successful rounds.
+   `/system scheduler print detail` shows `run-count` increasing,
+   `/system script environment print` shows `vrrpReachOkCount` advancing while
+   demoted, and `/log print` records only priority transitions (`script,info
+   vrrp-reachability: ...`); test by disabling the uplink or temporarily
+   pointing the target list at unroutable addresses, then confirm handback
+   after 12 successful rounds.
 
 5. **Graceful failover/handback.** Disable/re-enable the primary VRRP
    interface (or stop/start adverts). On takeover verify GARP/VIP, client
